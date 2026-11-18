@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from . import media, reframe, transcribe
-from .select_clips import select_clips, snap_to_words
+from .select_clips import prepare_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
@@ -17,7 +17,7 @@ WORK_DIR = ROOT / "work"
 OUT_DIR = ROOT / "output"
 
 
-def log(msg: str):
+def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
@@ -33,7 +33,7 @@ def file_id(p: Path) -> str:
     return h.hexdigest()[:12]
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("video", type=Path)
     ap.add_argument("-n", "--num-clips", type=int, default=3)
@@ -45,6 +45,10 @@ def main():
     args = ap.parse_args()
 
     src = args.video.resolve()
+    if not src.is_file():
+        ap.error(f"Video file does not exist: {src}")
+    if args.num_clips < 1 or not 0 < args.min <= args.max:
+        ap.error("Require -n >= 1 and 0 < --min <= --max")
     job = f"{slug(src.stem)}-{file_id(src)}"
     work = WORK_DIR / job
     work.mkdir(parents=True, exist_ok=True)
@@ -60,18 +64,25 @@ def main():
     audio.unlink(missing_ok=True)
     log(f"  {len(words)} words")
 
+    if not words:
+        ap.exit(message="No speech detected. No clips to render.\n")
+
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
-    if picks_file.exists() and not args.reselect:
+    cached_picks = picks_file.exists() and not args.reselect
+    if cached_picks:
         clips = json.loads(picks_file.read_text())
     else:
         log(f"asking Claude ({args.model}) to pick the best {args.num_clips} moments...")
         clips = select_clips(transcribe.to_timed_lines(words), args.num_clips, args.min, args.max, args.model)
-        clips = [snap_to_words(c, words) for c in clips]
-        picks_file.write_text(json.dumps(clips, indent=2))
+    clips = prepare_clips(clips, words, info["duration"], args.num_clips)
+    if not cached_picks:
+        pending = picks_file.with_suffix(".tmp")
+        pending.write_text(json.dumps(clips, indent=2))
+        pending.replace(picks_file)
     for i, c in enumerate(clips, 1):
         log(f"  #{i} [{c['score']}] {c['start']:.1f}-{c['end']:.1f}s  \"{c['hook']}\" — {c['reason']}")
-    if args.select_only:
+    if args.select_only or not clips:
         return
 
     # 3. Cut, reframe, render each clip
@@ -98,7 +109,7 @@ def main():
             "videoSrc": f"jobs/{job}/{name}.mp4",
             "srcWidth": info["width"],
             "srcHeight": info["height"],
-            "durationSec": round(c["end"] - c["start"], 3),
+            "durationSec": c["end"] - c["start"],
             "crop": crop,
             "words": clip_words,
             "hook": c["hook"],

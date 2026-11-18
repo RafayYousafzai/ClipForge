@@ -19,7 +19,9 @@ def transcribe(audio: Path, cache: Path) -> list[dict]:
             text = w["word"].strip()
             if text:
                 words.append({"text": text, "start": round(w["start"], 3), "end": round(w["end"], 3)})
-    cache.write_text(json.dumps(words))
+    pending = cache.with_suffix(".tmp")
+    pending.write_text(json.dumps(words))
+    pending.replace(cache)
     return words
 
 

@@ -1,24 +1,28 @@
 """Track the speaker's face so the 9:16 crop follows them like a camera operator would."""
-import urllib.request
+import warnings
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "face_detection_yunet_2023mar.onnx"
-
-
-def _detector(w: int, h: int):
-    if not MODEL_PATH.exists():
-        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(YUNET_URL, MODEL_PATH)
-    return cv2.FaceDetectorYN.create(str(MODEL_PATH), "", (w, h), score_threshold=0.7)
 
 
 def track(clip_path: Path, sample_fps: float = 4.0) -> list[dict]:
     """Returns keyframes [{t, x}] where x is the normalized horizontal center (0..1) of the subject."""
+    if not MODEL_PATH.is_file():
+        warnings.warn(f"YuNet model missing at {MODEL_PATH}. Using a centered crop.", stacklevel=2)
+        return [{"t": 0.0, "x": 0.5}]
     cap = cv2.VideoCapture(str(clip_path))
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Could not open video for tracking: {clip_path}")
+        return _track_frames(cap, sample_fps)
+    finally:
+        cap.release()
+
+
+def _track_frames(cap: cv2.VideoCapture, sample_fps: float) -> list[dict]:
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     step = max(1, round(fps / sample_fps))
     # Detect on a downscaled frame for speed
@@ -26,7 +30,7 @@ def track(clip_path: Path, sample_fps: float = 4.0) -> list[dict]:
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     scale = 640 / W
     dw, dh = 640, int(H * scale)
-    det = _detector(dw, dh)
+    det = cv2.FaceDetectorYN.create(str(MODEL_PATH), "", (dw, dh), score_threshold=0.7)
 
     raw: list[tuple[float, float | None]] = []
     i = 0
@@ -35,7 +39,9 @@ def track(clip_path: Path, sample_fps: float = 4.0) -> list[dict]:
         if not ok:
             break
         if i % step == 0:
-            _, frame = cap.retrieve()
+            ok, frame = cap.retrieve()
+            if not ok:
+                raise ValueError(f"Could not decode frame {i} for tracking")
             small = cv2.resize(frame, (dw, dh))
             _, faces = det.detect(small)
             x = None
@@ -45,7 +51,6 @@ def track(clip_path: Path, sample_fps: float = 4.0) -> list[dict]:
                 x = (f[0] + f[2] / 2) / dw
             raw.append((i / fps, x))
         i += 1
-    cap.release()
     return _smooth(raw)
 
 

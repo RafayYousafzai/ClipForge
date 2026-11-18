@@ -1,5 +1,6 @@
 """Ask Claude (via the local Claude Code CLI, headless) to pick the best moments."""
 import json
+import math
 import subprocess
 
 SCHEMA = {
@@ -72,14 +73,41 @@ def select_clips(transcript: str, n: int = 3, min_len: int = 20, max_len: int = 
     if data is None:  # fall back to parsing the text result
         text = envelope.get("result", "")
         data = json.loads(text[text.find("{"): text.rfind("}") + 1])
-    clips = sorted(data["clips"], key=lambda c: -c["score"])
-    return clips[:n]
+    return data["clips"]
 
 
-def snap_to_words(clip: dict, words: list[dict], pad: float = 0.15) -> dict:
-    """Align clip edges to real word boundaries so we never cut mid-word."""
-    starts = [w for w in words if w["start"] >= clip["start"] - 1.0]
-    first = min(starts, key=lambda w: abs(w["start"] - clip["start"])) if starts else words[0]
-    ends = [w for w in words if w["end"] <= clip["end"] + 1.0]
-    last = min(ends, key=lambda w: abs(w["end"] - clip["end"])) if ends else words[-1]
-    return {**clip, "start": max(0.0, first["start"] - pad), "end": last["end"] + pad + 0.25}
+def snap_to_words(clip: dict, words: list[dict], duration: float, pad: float = 0.15) -> dict:
+    """Snap to complete speech intervals, padding only into surrounding silence."""
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Video duration must be finite and positive")
+    intervals: list[tuple[float, float]] = []
+    for start, end in sorted((max(0.0, w["start"]), min(duration, w["end"])) for w in words):
+        if end <= start:
+            continue
+        if intervals and start < intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((start, end))
+    if not intervals:
+        raise ValueError("No timed speech within the video")
+
+    first = min(range(len(intervals)), key=lambda i: abs(intervals[i][0] - clip["start"]))
+    last = min(range(first, len(intervals)), key=lambda i: abs(intervals[i][1] - clip["end"]))
+    start, end = intervals[first][0], intervals[last][1]
+    # Share silence between adjacent clips. Re-snapping a cached clip is idempotent.
+    left = (intervals[first - 1][1] + start) / 2 if first else 0.0
+    right = (end + intervals[last + 1][0]) / 2 if last + 1 < len(intervals) else duration
+    return {**clip, "start": max(start - max(0, pad), left),
+            "end": min(end + max(0, pad) + 0.25, right)}
+
+
+def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int) -> list[dict]:
+    selected: list[dict] = []
+    for pick in sorted(picks, key=lambda c: -c["score"]):
+        clip = snap_to_words(pick, words, duration)
+        if any(clip["start"] < other["end"] and other["start"] < clip["end"] for other in selected):
+            continue
+        selected.append(clip)
+        if len(selected) == limit:
+            break
+    return selected

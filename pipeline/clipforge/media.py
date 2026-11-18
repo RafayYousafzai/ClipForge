@@ -14,14 +14,15 @@ def probe(path: Path) -> dict:
     num, den = video.get("avg_frame_rate", "30/1").split("/")
     fps = float(num) / float(den) if float(den) else 30.0
     # Respect rotation metadata (phone videos)
-    rotation = 0
+    rotation = int(video.get("tags", {}).get("rotate", 0)) % 360
     for sd in video.get("side_data_list", []) or []:
         if "rotation" in sd:
-            rotation = abs(int(sd["rotation"]))
+            rotation = int(sd["rotation"]) % 360
     w, h = int(video["width"]), int(video["height"])
     if rotation in (90, 270):
         w, h = h, w
-    return {"width": w, "height": h, "fps": fps, "duration": float(data["format"]["duration"])}
+    duration = video.get("duration") or data["format"]["duration"]
+    return {"width": w, "height": h, "fps": fps, "duration": float(duration)}
 
 
 def extract_audio(src: Path, dst: Path) -> Path:
