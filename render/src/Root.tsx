@@ -1,6 +1,6 @@
 import {Composition} from 'remotion';
 import {Clip} from './Clip';
-import type {ClipProps} from './types';
+import {outputSizes, type ClipProps} from './types';
 
 const defaults: ClipProps = {
   videoSrc: '', srcWidth: 1920, srcHeight: 1080, durationSec: 3,
@@ -16,6 +16,8 @@ const defaults: ClipProps = {
 export const Root = () => (
   <Composition id="Clip" component={Clip} width={1080} height={1920}
     fps={30} durationInFrames={90} defaultProps={defaults}
-    calculateMetadata={({props}) => ({durationInFrames: Math.ceil(props.durationSec * 30)})}
+    calculateMetadata={({props}) => ({
+      ...outputSizes[props.format ?? 'vertical'], durationInFrames: Math.ceil(props.durationSec * 30),
+    })}
   />
 );

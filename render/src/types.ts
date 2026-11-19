@@ -1,12 +1,21 @@
 export type Word = {text: string; start: number; end: number; marked?: boolean; emoji?: string};
 
 type Position = {cropX?: number; cropY?: number; topX?: number; topY?: number; bottomX?: number; bottomY?: number; cropHeight?: number; topHeight?: number; bottomHeight?: number};
+export type Box = [number, number, number, number];
+export const outputSizes = {
+  vertical: {width: 1080, height: 1920},
+  landscape: {width: 1920, height: 1080},
+  square: {width: 1080, height: 1080},
+} as const;
+
 export type Segment = Position & {
-  start: number; end: number; layout: 'single' | 'wide' | 'split';
+  start: number; end: number; layout: 'single' | 'wide' | 'split' | 'full' | 'stack' | 'gameplay' | 'pip';
+  facecam?: Box; face?: Box; fit?: 'crop' | 'contain';
   positions?: (Position & {t: number})[];
 };
 
 export type ClipProps = {
+  format?: keyof typeof outputSizes;
   videoSrc: string;
   srcWidth: number;
   srcHeight: number;

@@ -29,7 +29,8 @@ def probe(path: Path) -> dict:
     if rotation in (90, 270):
         w, h = h, w
     duration = video.get("duration") or data["format"]["duration"]
-    return {"width": w, "height": h, "fps": fps, "duration": float(duration)}
+    title = data["format"].get("tags", {}).get("title", "")
+    return {"width": w, "height": h, "fps": fps, "duration": float(duration), "title": title}
 
 
 def extract_audio(src: Path, dst: Path) -> Path:

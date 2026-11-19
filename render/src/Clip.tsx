@@ -5,6 +5,7 @@ import {
   spring, staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
+import {gamingView} from './Gaming';
 import {soundCues} from './sound';
 import type {ClipProps, Segment, Word} from './types';
 
@@ -44,7 +45,7 @@ type VisualProps = ClipProps & {
   keywords: Set<string>;
 };
 
-function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, hook,
+function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, hook,
   cutFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
@@ -81,6 +82,8 @@ function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame 
     : interpolate(age, [0, 3 * fps], [1, 1.08], clamp);
   const segment = segments?.find(s => s.start <= time && time < s.end);
   const layout = segment?.layout ?? (segments ? 'wide' : 'single');
+  const landscape = format === 'landscape';
+  const overlayScale = Math.min(width / 1080, height / 1920);
   const legacyCenter = crop.length > 1
     ? interpolate(time, crop.map(k => k.t), crop.map(k => k.x), clamp) : crop[0]?.x ?? .5;
   function position(key: 'cropX' | 'cropY' | 'topX' | 'topY' | 'bottomX' | 'bottomY' | 'cropHeight' | 'topHeight' | 'bottomHeight', shot?: Segment) {
@@ -92,7 +95,7 @@ function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame 
       if (next === 0) return points[0][key] ?? fallback;
       const a = points[next - 1], b = points[next];
       const from = a[key] ?? fallback, to = b[key] ?? fallback;
-      return Math.abs(to - from) > .035 ? from : interpolate(time, [a.t, b.t], [from, to], clamp);
+      return shot?.fit === undefined && Math.abs(to - from) > .035 ? from : interpolate(time, [a.t, b.t], [from, to], clamp);
     }
     return points?.[0]?.[key] ?? shot?.[key] ?? (key === 'cropX' ? legacyCenter : fallback);
   }
@@ -119,7 +122,9 @@ function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame 
   }
   const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
     ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
-  const faces = panels.flatMap(p => p.face ? [p.face] : []);
+  const game = segment && ['gameplay', 'stack', 'pip'].includes(layout)
+    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment)) : undefined;
+  const faces = game?.faces ?? panels.flatMap(p => p.face ? [p.face] : []);
   const active = chunks.find(chunk => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
   const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
   const switchIndex = transitions.filter(f => f <= frame).length - 1;
@@ -132,7 +137,10 @@ function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame 
 
   return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: family, fontWeight: 900}}>
     {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${blur * 6}px)`,
-      transform: `scale(${1 + blur * .055})`}}>
+      transform: game || landscape ? undefined : `scale(${1 + blur * .055})`}}>
+      {game?.view}
+      {layout === 'full' && <OffthreadVideo muted src={src} style={{width, height, objectFit: 'contain',
+        transform: `scale(${1 + (zoom - 1) * .25})`}}/>}
       {layout === 'wide' && <>
         <OffthreadVideo muted src={src} style={{width, height, objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>
         <OffthreadVideo muted src={src} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
@@ -144,14 +152,16 @@ function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame 
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
     {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
     <Captions chunk={active} emoji={emojiWord} faces={faces} style={style} family={family}
+      preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>
     {hook && time < hookEnd && <div style={{
-      position: 'absolute', top: '18%', width: '100%', textAlign: 'center', perspective: 1200,
-      transform: 'translateY(-50%)',
+      position: 'absolute', top: landscape ? '5%' : game?.divider ? '48%' : '18%', left: landscape ? '4%' : 0,
+      width: landscape ? '70%' : '100%', textAlign: landscape ? 'left' : 'center', perspective: 1200,
+      transform: landscape ? undefined : 'translateY(-50%)',
     }}>
       <div style={{
         display: 'inline-block', maxWidth: '84%', backgroundColor: 'white', color: 'black',
-        padding: '22px 38px', borderRadius: 30, fontSize: 66 * 1.3, lineHeight: 1.12,
+        padding: `${22 * overlayScale}px ${38 * overlayScale}px`, borderRadius: 30 * overlayScale, fontSize: 66 * 1.3 * overlayScale, lineHeight: 1.12,
         overflowWrap: 'anywhere', opacity: fade,
         transform: `rotateX(${-12 * (1 - enter(0))}deg) scale(${1.15 - 0.15 * enter(0)})`,
       }}>{hook}</div>

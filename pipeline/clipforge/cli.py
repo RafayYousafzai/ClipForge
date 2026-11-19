@@ -1,4 +1,4 @@
-"""clipforge <video> — long video in, a few polished vertical clips out."""
+"""clipforge <video> — turn a long video into polished clips."""
 import argparse
 import fcntl
 import hashlib
@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import media, moments, reframe, signals, transcribe
+from . import facecam, media, moments, reframe, signals, transcribe
 from .captions import localize
 from .edit import FPS, edit_words, token
 from .select_clips import VIBES, build_moment_map, prepare_clips, review_clips, select_clips
@@ -64,7 +64,7 @@ def download(url: str, progress: Progress | None = None) -> Path:
             command = [
                 sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--playlist-items", "1",
                 "-f", "bv[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]",
-                "--merge-output-format", "mp4", "--remux-video", "mp4",
+                "--embed-metadata", "--merge-output-format", "mp4", "--remux-video", "mp4",
                 "-o", str(Path(tmp) / "source.%(ext)s"),
             ]
             if progress and progress.path:
@@ -89,6 +89,8 @@ def download(url: str, progress: Progress | None = None) -> Path:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("video", help="local video, HTTP(S) link, or cached job directory for --more/--show-more")
+    ap.add_argument("--format", choices=["vertical", "landscape", "square"], default="vertical")
+    ap.add_argument("--content", choices=["auto", "talk", "gaming"], default="auto")
     ap.add_argument("--vibe", choices=VIBES, default="auto")
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
     ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
@@ -182,15 +184,16 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
         if cached.get("source_id", job) != job:
             raise ValueError("The cached selection belongs to a different source video.")
         words = json.loads(words_path(work, cached).read_text())
-    else:
-        work.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+    content, reason = facecam.content_type(src, work, args.content)
+    log(f"Content: {content} ({reason})")
+    if args.only is None:
         with (work / "selection.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             clips, words, language, mixed = analyze(args, progress, src, work, count)
-        if args.select_only or not clips:
-            return
         indices = list(range(1, len(clips) + 1))
-    render(args, progress, src, job, work, clips, indices, words, language, mixed)
+    if clips and not args.select_only:
+        render(args, progress, src, job, work, clips, indices, words, language, mixed, content)
 
 
 def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
@@ -440,8 +443,61 @@ def render_movie(command: list[str], on_progress: Callable[[int], None]) -> None
             raise subprocess.CalledProcessError(proc.returncode, command)
 
 
+def layout_props(path: Path, info: dict, duration: float, words: list[dict], reactions: list[float],
+                 content: str, output_format: str, cache: Path, debug: Path | None) -> dict:
+    landscape = output_format == "landscape"
+    full = landscape and abs(info["width"] / info["height"] - 16 / 9) < .02
+    if content == "gaming":
+        try:
+            scenes = facecam.clip_plan(path, cache, duration)
+        except Exception as exc:
+            log(f"  Facecam analysis unavailable ({exc}). Using full gameplay.")
+            scenes = [{"start": 0., "end": duration, "layout": "gameplay", "fit": "contain"}]
+    else:
+        scenes = [{"start": 0., "end": duration, "layout": "talk"}]
+
+    tracked: dict = {}
+    if not full and any(s["layout"] == "talk" for s in scenes):
+        try:
+            tracked = reframe.track(path, words, reactions, duration, debug, single_subject=output_format == "square")
+        except Exception as exc:
+            log(f"  Speaker tracking unavailable ({exc}). Using a static crop.")
+
+    segments = []
+    for scene in scenes:
+        start, end = scene["start"], scene["end"]
+        if scene["layout"] == "talk":
+            if full:
+                segments.append({"start": start, "end": end, "layout": "full"})
+                continue
+            cursor = start
+            fallback = {**scene, "layout": "single"}
+            for shot in tracked.get("segments", []):
+                lo, hi = max(start, shot["start"]), min(end, shot["end"])
+                if lo >= hi:
+                    continue
+                if lo > cursor:
+                    segments.append({**fallback, "start": cursor, "end": lo})
+                if shot["layout"] == "wide" and ("cropX" in scene or output_format == "square"):
+                    shot = fallback
+                segments.append({**shot, "start": lo, "end": hi})
+                cursor = hi
+            if cursor < end:
+                segments.append({**fallback, "start": cursor})
+        elif scene["layout"] == "stack":
+            segments.append({**scene, "layout": "stack" if output_format == "vertical" else "pip"})
+        else:
+            fit = {"landscape": "contain", "square": "crop"}.get(output_format, scene["fit"])
+            segments.append({**scene, "layout": "gameplay", "fit": fit})
+    props = {"format": output_format, "segments": segments}
+    if content == "talk" and "hookFrame" in tracked:
+        props["hookFrame"] = tracked["hookFrame"]
+    return props
+
+
 def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, work: Path,
-           clips: list[dict], indices: list[int], words: list[dict], language: str, mixed: bool) -> None:
+           clips: list[dict], indices: list[int], words: list[dict], language: str, mixed: bool,
+           content: str) -> None:
     # 3. Cut, reframe, render each clip
     out_dir = args.out_dir.resolve() if args.out_dir else OUT_DIR / job / time.strftime("%Y-%m-%d_%H-%M")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -501,8 +557,10 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                         reaction_times.append((total_frames - lo) / FPS + moment)
                 total_frames += hi - lo
             clip_step("track", 0.25, "Tracking faces for clip")
-            framing = reframe.track(cut_path, original, reaction_times, total_frames / FPS,
-                                    work / "debug" if args.debug_frames else None)
+            edit_id = hashlib.sha256(json.dumps(spans).encode()).hexdigest()[:20]
+            framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
+                                   content, args.format, work / f"facecam-v1-{edit_id}.json",
+                                   work / "debug" if args.debug_frames else None)
             props = {
                 "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
                 "srcWidth": cut_info["width"],

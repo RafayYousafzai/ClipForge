@@ -225,7 +225,7 @@ def measure_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN, landmarker: F
 
 
 def track(path: Path, words: list[dict], reactions: list[float], duration: float,
-          debug: Path | None = None) -> dict:
+          debug: Path | None = None, *, single_subject: bool = False) -> dict:
     import mediapipe as mp
 
     vision = mp.tasks.vision
@@ -255,6 +255,9 @@ def track(path: Path, words: list[dict], reactions: list[float], duration: float
 
         energy = rms(path)
         shots, speakers = plan_shots(frames, winners(frames, energy, words), energy, reactions)
+        if single_subject:
+            shots = [(speaker if speaker in shot else shot[0],) if len(shot) > 1 else shot
+                     for shot, speaker in zip(shots, speakers)]
         props: dict = {"segments": []}
         # Use a detected face for the first frame even if the clip opens on B-roll.
         first = next((i for i, faces in enumerate(frames) if faces), None)

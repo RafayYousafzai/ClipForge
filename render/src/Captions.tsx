@@ -19,14 +19,14 @@ function anchor(preferred: number, half: number, height: number, faces: Band[]) 
 }
 
 let measure: CanvasRenderingContext2D | null;
-export function Captions({chunk = [], emoji, faces, style, family, isMarked}: {
+export function Captions({chunk = [], emoji, faces, style, family, preferredY, scale, isMarked}: {
   chunk?: Word[]; emoji?: Word; faces: Band[]; style: NonNullable<ClipProps['style']>;
-  family: string; isMarked: (word: Word) => boolean;
+  family: string; preferredY: number; scale: number; isMarked: (word: Word) => boolean;
 }) {
   const frame = useCurrentFrame();
   const {fps, height, width} = useVideoConfig();
   const palette = palettes[style];
-  const size = palette.size * 1.15;
+  const size = palette.size * 1.15 * scale;
   const lineHeight = size * 1.18;
   const available = width * .89;
   measure ??= document.createElement('canvas').getContext('2d')!;
@@ -40,19 +40,19 @@ export function Captions({chunk = [], emoji, faces, style, family, isMarked}: {
     const splits = indices.slice(1).map(i => [indices.slice(0, i), indices.slice(i)]);
     rows = splits.reduce((a, b) => Math.max(...a.map(rowWidth)) <= Math.max(...b.map(rowWidth)) ? a : b);
   }
-  const half = rows.length * lineHeight / 2 + 19;
-  const y = anchor(height * .68, half, height, faces);
+  const half = rows.length * lineHeight / 2 + 19 * scale;
+  const y = anchor(preferredY, half, height, faces);
   const emojiAge = emoji ? frame / fps - emoji.start : 0;
   const bounce = (age: number) => spring({fps, frame: age, config: {mass: .65, damping: 9, stiffness: 270}});
   return <>
     {emoji && <div style={{position: 'absolute', width, textAlign: 'center',
-      top: anchor(y - half - 74, 85, height, [...faces, [y - half, y + half]]),
-      fontSize: 108, lineHeight: 1, opacity: interpolate(emojiAge, [.43, .75], [1, 0], {extrapolateLeft: 'clamp'}),
-      transform: `translateY(calc(-50% - ${20 * emojiAge}px)) rotate(${9 * Math.sin(emojiAge * 16)}deg) scale(${.4 + .6 * bounce(emojiAge * fps)})`,
+      top: anchor(y - half - 74 * scale, 85 * scale, height, [...faces, [y - half, y + half]]),
+      fontSize: 108 * scale, lineHeight: 1, opacity: interpolate(emojiAge, [.43, .75], [1, 0], {extrapolateLeft: 'clamp'}),
+      transform: `translateY(calc(-50% - ${20 * scale * emojiAge}px)) rotate(${9 * Math.sin(emojiAge * 16)}deg) scale(${.4 + .6 * bounce(emojiAge * fps)})`,
     }}>{emoji.emoji}</div>}
     {chunk.length > 0 && <div style={{position: 'absolute', top: y, width, transform: 'translateY(-50%)',
       fontSize: size, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
-      WebkitTextStroke: '5px #171820', paintOrder: 'stroke', textShadow: palette.shadow}}>
+      WebkitTextStroke: `${5 * scale}px #171820`, paintOrder: 'stroke', textShadow: palette.shadow}}>
       {rows.map(row => <div key={row[0]} style={{height: lineHeight, display: 'flex', gap, justifyContent: 'center',
         transform: `scaleX(${Math.min(1, available / rowWidth(row))})`}}>
         {row.map(i => {
