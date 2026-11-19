@@ -33,7 +33,7 @@ case "$command" in
     pwfile="$root/work/share-password"
     [[ -s "$pwfile" ]] || echo "clips123" > "$pwfile"
     if running && [[ -z "${CLIPFORGE_PASSWORD:-}" ]]; then "$0" stop >/dev/null; fi
-    CLIPFORGE_USER=friend CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
+    CLIPFORGE_USER=clips CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
     tunnel_log="$root/work/tunnel.log"
     : > "$tunnel_log"
     public=""
@@ -63,7 +63,7 @@ case "$command" in
     fi
     if [[ -z "$public" ]]; then tail -n 8 "$tunnel_log" >&2; "$0" stop >/dev/null; exit 1; fi
     echo "Share link: $public"
-    echo "Username:   friend"
+    echo "Username:   clips"
     echo "Password:   $(cat "$pwfile")"
     echo "Stop sharing: ./clipforge stop"
     ;;

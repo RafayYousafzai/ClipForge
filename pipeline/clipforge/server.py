@@ -33,6 +33,11 @@ class RenderRequest(BaseModel):
     clips: list[StrictInt]
 
 
+class MoreRequest(BaseModel):
+    vibes: list[str]
+    instructions: str = ""
+
+
 class JobQueue:
     def __init__(self, root: Path, lock_fd: int) -> None:
         self.root = root
@@ -100,7 +105,7 @@ class JobQueue:
 
     def queue_render(self, job: dict, indices: list[int]) -> None:
         job.update(status="rendering", selected=sorted(indices), queued_at=time.time(), error=None)
-        job.setdefault("chosen_at", job["queued_at"])
+        job["chosen_at"] = job["queued_at"]
         self.changed.notify()
 
     def choose(self, job_id: str, indices: list[int]) -> dict:
@@ -115,6 +120,23 @@ class JobQueue:
             self.save()
             return {"id": job_id, "status": job["status"]}
 
+    def queue_more(self, job_id: str, request: MoreRequest | None) -> dict:
+        with self.changed:
+            job = self.get(job_id)
+            if job["status"] not in ("awaiting_choice", "done"):
+                raise HTTPException(409, "Wait for this job to finish before requesting more clips.")
+            if request and any(v not in VIBES[1:] for v in request.vibes):
+                raise HTTPException(422, "Unknown vibe.")
+            if request is None and not job.get("reserve_count", 0):
+                raise HTTPException(409, "The reserve is empty.")
+            job["more"] = {"id": uuid.uuid4().hex, "previous": job["status"],
+                           "query": request.model_dump() if request else None}
+            job.pop("selected", None)
+            job.update(status="queued", error=None, queued_at=time.time())
+            self.save()
+            self.changed.notify()
+            return {"id": job_id, "status": "queued"}
+
     def retry(self, job_id: str) -> dict:
         with self.changed:
             job = self.get(job_id)
@@ -123,7 +145,8 @@ class JobQueue:
             if job.get("selected"):
                 self.queue_render(job, job["selected"])
             else:
-                (self.runs / job_id / "progress.jsonl").unlink(missing_ok=True)
+                if not job.get("more"):
+                    (self.runs / job_id / "progress.jsonl").unlink(missing_ok=True)
                 job.update(status="queued", queued_at=time.time(), error=None)
                 self.changed.notify()
             self.save()
@@ -145,10 +168,13 @@ class JobQueue:
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
                            "--style", options["style"], "--captions", options["captions"],
-                           "--instructions=" + options["instructions"], "--selection-file", str(run / "clips.json"),
+                           "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
                 job.pop("queued_at", None)
                 rendering = bool(job.get("selected"))
+                more = job.get("more")
+                if not more:
+                    command.append("--instructions=" + options["instructions"])
                 if rendering:
                     completed = {e["clip"] for e in self.progress(job_id)
                                  if "result" in e and (out / e["result"]["filename"]).is_file()}
@@ -160,6 +186,15 @@ class JobQueue:
                     command.extend(["--only", ",".join(map(str, pending))])
                     job["attempt"] = job.get("attempt", 0) + 1
                     progress_file = run / f"render-{job['attempt']}.jsonl"
+                elif more:
+                    query = more["query"]
+                    if query is None:
+                        command.append("--show-more")
+                    else:
+                        command.extend(["--more", "--vibes=" + ",".join(query["vibes"]),
+                                        "--instructions=" + query["instructions"]])
+                    command.extend(["--request-id", more["id"]])
+                    progress_file = run / f"more-{more['id']}.jsonl"
                 else:
                     command.append("--select-only")
                     progress_file = run / "progress.jsonl"
@@ -174,7 +209,8 @@ class JobQueue:
                                                 pass_fds=(self.lock_fd,))
                     self.active = proc
                 except OSError as exc:
-                    job.update(status="error", error=str(exc))
+                    job.update(status=more["previous"] if more else "error", error=str(exc))
+                    job.pop("more", None)
                     self.save()
                     continue
 
@@ -189,16 +225,22 @@ class JobQueue:
                     job.update(status="interrupted", error="The server stopped during this job.")
                 elif code:
                     reason = last.get("message") if last.get("stage") == "error" else None
-                    job.update(status="error", error=reason or f"ClipForge exited with code {code}.")
-                elif not rendering and last.get("candidates"):
+                    job.update(status=more["previous"] if more else "error", error=reason or f"ClipForge exited with code {code}.")
+                elif not rendering and last.get("stage") == "pick":
                     job.update(status="awaiting_choice", candidates=last["candidates"], suggested=last["suggested"])
-                    if options["clips"] != "auto":
+                    job.update(reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
+                    if more and last.get("added") == 0:
+                        job["status"] = more["previous"]
+                    if not more and options["clips"] != "auto":
                         top = job["candidates"][:int(options["clips"])]
                         self.queue_render(job, [c["index"] for c in top])
                 elif last.get("stage") == "done":
                     job["status"] = "done"
                 else:
-                    job.update(status="error", error="ClipForge exited without a final progress record.")
+                    job.update(status=more["previous"] if more else "error",
+                               error="ClipForge exited without a final progress record.")
+                if not self.stopping:
+                    job.pop("more", None)
                 self.save()
 
     @staticmethod
@@ -214,15 +256,23 @@ class JobQueue:
         job = self.get(job_id)
         if "chosen_at" in job:
             events.append({"stage": "queue", "pct": 40, "message": "Waiting to render", "at": job["chosen_at"]})
+        previous_batch: list[dict] = []
         for attempt in range(1, job.get("attempt", 0) + 1):
-            batch = self.read_events(run / f"render-{attempt}.jsonl")
-            if attempt > 1 and events:
-                previous = events[-1]
+            if previous_batch and previous_batch[-1]["stage"] != "done":
+                previous = previous_batch[-1]
                 events.append({"stage": "interrupted", "pct": previous.get("pct", 40),
                                "at": previous.get("at"), "message": "Render interrupted"})
+            batch = self.read_events(run / f"render-{attempt}.jsonl")
             events.extend(batch)
+            previous_batch = batch
+        for path in sorted(run.glob("more-*.jsonl")):
+            events.extend(self.read_events(path))
+        if all(e.get("at") is not None for e in events):
+            events.sort(key=lambda e: e["at"])
         if job["status"] == "done" and events and events[-1]["stage"] != "done":
-            events.append({"stage": "done", "pct": 100, "at": events[-1].get("at"), "message": "Finished rendering"})
+            last = events[-1]
+            message = last["message"] if last["stage"] == "pick" else "Finished rendering"
+            events.append({"stage": "done", "pct": 100, "at": last.get("at"), "message": message})
         return events
 
     def get(self, job_id: str) -> dict:
@@ -232,7 +282,7 @@ class JobQueue:
 
     @staticmethod
     def summary(job: dict) -> dict:
-        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested")}
+        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more")}
 
     def detail(self, job_id: str) -> dict:
         with self.changed:
@@ -241,7 +291,7 @@ class JobQueue:
             clips = {}
             suggested = job.get("suggested")
             for event in events:
-                if "suggested" in event:
+                if "suggested" in event and not job.get("suggested"):
                     suggested = event["suggested"]
                 if "result" in event:
                     result = event["result"]
@@ -381,6 +431,14 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.post("/api/jobs/{job_id}/render", status_code=202)
     def render(job_id: str, request: RenderRequest) -> dict:
         return app.state.queue.choose(job_id, request.clips)
+
+    @app.post("/api/jobs/{job_id}/more", status_code=202)
+    def more(job_id: str, request: MoreRequest) -> dict:
+        return app.state.queue.queue_more(job_id, request)
+
+    @app.post("/api/jobs/{job_id}/show-more", status_code=202)
+    def show_more(job_id: str) -> dict:
+        return app.state.queue.queue_more(job_id, None)
 
     @app.post("/api/jobs/{job_id}/retry", status_code=202)
     def retry(job_id: str) -> dict:

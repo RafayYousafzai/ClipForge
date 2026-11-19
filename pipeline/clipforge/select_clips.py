@@ -6,11 +6,10 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .edit import FPS
+from .moments import PAGE_SIZE, POOL_SIZE, SECTION_SCHEMA, VIBES, map_request, overlaps, scored_sections, sections
 from .signals import Reaction
 from .transcribe import to_timed_lines
 
-VIBES = ("auto", "funny", "emotional", "motivational", "philosophy",
-         "controversial", "educational", "storytelling")
 SUGGESTION = {
     "type": "object", "required": ["count", "vibe", "why"],
     "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -23,7 +22,7 @@ SCHEMA = {
     "properties": {
         "suggested": SUGGESTION,
         "clips": {
-            "type": "array",
+            "type": "array", "maxItems": POOL_SIZE,
             "items": {
                 "type": "object",
                 "properties": {
@@ -105,6 +104,13 @@ def ask_claude(prompt: str, schema: dict, model: str, *, timeout: int = 900) -> 
     return data
 
 
+def build_moment_map(words: list[dict]) -> list[dict]:
+    bounds = sections(words)
+    schema = {"type": "object", "properties": {"moment_map": SECTION_SCHEMA}, "required": ["moment_map"]}
+    result = ask_claude(map_request(bounds) + "\n" + to_timed_lines(words), schema, "sonnet")
+    return scored_sections(bounds, result["moment_map"])
+
+
 def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float) -> str:
     lines = []
     index = 0
@@ -178,10 +184,11 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
 def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                  model: str, instructions: str, *, hinglish: bool = False,
                  reactions: list[Reaction] | None = None, vibe: str = "auto",
-                 suggested: dict | None = None) -> list[dict]:
+                 suggested: dict | None = None, moment_map: list[dict] | None = None,
+                 excerpts: list[dict] | None = None) -> list[dict]:
     end = max(w["end"] for w in words)
     windows = [(words, 0, math.inf)]
-    if end > 3600:
+    if excerpts is None and end > 3600:
         overlap = max(90, max_len + 5)
         width = max(1200, 2 * overlap)
         windows = []
@@ -193,22 +200,41 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
             start += width - overlap
     picks = []
     recommendations = []
+    unmapped = sections(words) if moment_map is not None else []
     for window, lo, hi in windows:
         if not window:
             continue
-        prompt = PROMPT.format(count=f"the {n} best moments" if n else "up to 10 viable candidates",
-                               min_len=min_len, max_len=max_len, transcript=marked_transcript(window, reactions or [], lo, hi),
+        if excerpts is None:
+            transcript = marked_transcript(window, reactions or [], lo, hi)
+        else:
+            transcript = "\n".join(
+                f"SECTION [{s['start']}–{s['end']}]\n" + marked_transcript(
+                    [w for w in window if s["start"] <= w["start"] < s["end"]], reactions or [], s["start"], s["end"])
+                for s in excerpts)
+        prompt = PROMPT.format(count=f"up to {n or POOL_SIZE} ranked candidates",
+                               min_len=min_len, max_len=max_len, transcript=transcript,
                                vibe_guidance=("Pick whatever moments are strongest." if vibe == "auto"
                                               else f"User wants {vibe} moments."),
                                language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
                                                   if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
-        result = ask_claude(prompt, SCHEMA, model)
+        bounds = [s for s in unmapped if lo <= s["start"] and s["end"] <= hi]
+        schema = SCHEMA
+        if bounds:
+            schema = {**SCHEMA, "properties": {**SCHEMA["properties"], "moment_map": SECTION_SCHEMA},
+                      "required": [*SCHEMA["required"], "moment_map"]}
+            prompt += "\n" + map_request(bounds)
+        if excerpts is not None:
+            prompt += "\nEach clip must fit within a single supplied SECTION. Return [] if none fit."
+        result = ask_claude(prompt, schema, model)
+        if bounds and moment_map is not None:
+            moment_map.extend(scored_sections(bounds, result["moment_map"]))
+            unmapped = [s for s in unmapped if s not in bounds]
         picks.extend(result["clips"])
         if suggested is not None:
             recommendations.append(result["suggested"])
-    if not picks:
-        raise ValueError("Claude returned no clip candidates. Retry selection.")
+    if unmapped:
+        raise ValueError("Incomplete moment map.")
     if suggested is not None:
         if len(recommendations) == 1:
             suggested.update(recommendations[0])
@@ -248,7 +274,8 @@ def snap_to_words(clip: dict, words: list[dict], duration: float, pad: float = 0
 
 
 def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int | None,
-                  reactions: list[Reaction] | None = None) -> list[dict]:
+                  reactions: list[Reaction] | None = None, *, cap: int = PAGE_SIZE,
+                  excluded: list[dict] | None = None, within: list[dict] | None = None) -> list[dict]:
     selected: list[dict] = []
     for pick in sorted(picks, key=lambda c: -c["score"]):
         if limit is None and selected and pick["score"] < 75:
@@ -269,9 +296,11 @@ def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: 
                 frames = math.ceil(hi * FPS) - math.floor(lo * FPS)
                 if clip["start"] < lo < hi <= clip["end"] and 1.5 * FPS <= frames <= 2.5 * FPS:
                     clip["teaser"] = {"start": lo, "end": hi}
-        if any(clip["start"] < other["end"] and other["start"] < clip["end"] for other in selected):
+        if within is not None and not any(s["start"] <= clip["start"] < clip["end"] <= s["end"] for s in within):
+            continue
+        if any(overlaps(clip, other) for other in (excluded or [])) or any(overlaps(clip, other) for other in selected):
             continue
         selected.append(clip)
-        if len(selected) >= min(limit or 10, 10):
+        if len(selected) >= min(limit or cap, cap):
             break
     return selected

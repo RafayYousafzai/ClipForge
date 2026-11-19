@@ -10,6 +10,8 @@ export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
   candidates: Candidate[]
+  reserve_count?: number
+  new_from?: number | null
   selected?: number[]
   queued_at?: number
   clips: (Moment & { url: string })[]
@@ -88,14 +90,17 @@ export function Timeline({ job }: { job: Detail }) {
 }
 
 export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choose: (indices: number[]) => void }) {
-  const moments = job.candidates
-  const recommended = job.suggested?.count ?? 1
+  const available = job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
+  const firstNew = job.new_from ?? 1
+  const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
+  const recommended = Math.min(moments.length, job.suggested?.count ?? 1)
   const top = (n: number) => moments.slice(0, n).map(c => c.index)
   const [selected, setSelected] = useState(() => top(recommended))
   const [preview, setPreview] = useState<number | null>(null)
   const presets: [string, number][] = [
     ['Top 1', 1], ['Top 3', 3], [`AI pick (${recommended})`, recommended], ['All', moments.length],
   ]
+  if (!moments.length) return null
   return <section className="picker">
     <header className="pick-banner">
       <h2>AI found {moments.length} {moments.length === 1 ? 'moment' : 'moments'} — recommends {recommended}</h2>
@@ -122,7 +127,7 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
 
 export function Results({ job }: { job: Detail }) {
   const rendering = job.status === 'rendering'
-  const indices = rendering && job.selected ? job.selected : job.clips.map(c => c.index)
+  const indices = [...new Set([...job.clips.map(c => c.index), ...(rendering ? job.selected ?? [] : [])])]
   return <>
     <h2>Clips <span className="counter">{job.clips.length}{rendering && ` / ${indices.length}`}</span></h2>
     {!indices.length && <p className="muted">No finished clips.</p>}

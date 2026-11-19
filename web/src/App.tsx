@@ -108,17 +108,44 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
   </form>
 }
 
+type MoreQuery = { vibes: string[]; instructions: string }
+
+function FindMore({ reserve, busy, search, reveal }: {
+  reserve: number; busy: boolean; search: (query: MoreQuery) => void; reveal: () => void
+}) {
+  const [selected, setSelected] = useState<string[]>([])
+  const [instructions, setInstructions] = useState('')
+  return <section className="find-more">
+    <h2>Find more clips</h2>
+    <fieldset disabled={busy}><legend>Vibes</legend><div className="chips">
+      {vibes.filter(([v]) => v !== 'auto').map(([v, label]) =>
+        <label key={v} className={`chip ${selected.includes(v) ? 'chosen' : ''}`}>
+          <input type="checkbox" checked={selected.includes(v)} onChange={e =>
+            setSelected(e.target.checked ? [...selected, v] : selected.filter(item => item !== v))} />{label}
+        </label>)}
+    </div></fieldset>
+    <label className="instruction-label" htmlFor="more-instructions">Instructions <span>(optional)</span></label>
+    <input id="more-instructions" className="instructions" value={instructions} disabled={busy}
+      placeholder="What else should we look for?" onChange={e => setInstructions(e.target.value)} />
+    <div className="quick-picks">
+      <button disabled={busy} onClick={() => search({ vibes: selected, instructions })}>Find more →</button>
+      {reserve > 0 && <button disabled={busy} onClick={reveal}>Show more (free)</button>}
+    </div>
+    <small className="muted">Find more scans about 10% of a long transcript. Short videos may use a larger share.</small>
+  </section>
+}
+
 function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; newJob: () => void }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'cancel' | 'remove' | null>(null)
   const live = ['queued', 'running', 'rendering'].includes(job.status)
-  async function advance(action: 'render' | 'retry', indices?: number[]) {
+  async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[] }) {
     setPending(true)
     setError('')
     try {
       await read(`/api/jobs/${job.id}/${action}`, { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: indices && JSON.stringify({ clips: indices }) })
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
       refresh()
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not update this job.') }
     finally { setPending(false) }
@@ -145,7 +172,10 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
         <button className="text-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
       {error && <p role="alert">{error}</p>}
     </div>
-    {job.status === 'awaiting_choice' && <Picker job={job} busy={pending} choose={indices => advance('render', indices)} />}
+    {(job.status === 'done' || job.status === 'awaiting_choice') && <FindMore reserve={job.reserve_count ?? 0}
+      busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} />}
+    {job.status === 'awaiting_choice' && <Picker key={job.new_from ?? 0} job={job} busy={pending}
+      choose={clips => advance('render', { clips })} />}
     {job.status !== 'awaiting_choice' && job.suggested && <p className="recommendation">
       <strong>AI recommends {job.suggested.count}</strong> — {job.suggested.why}</p>}
     {(job.status === 'rendering' || !live && job.status !== 'awaiting_choice' || job.clips.length > 0) && <Results job={job} />}

@@ -1,0 +1,81 @@
+"""Local transcript section indexing, ranking and selection snapshots."""
+import json
+import math
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+VIBES = ("auto", "funny", "emotional", "motivational", "philosophy",
+         "controversial", "educational", "storytelling")
+PAGE_SIZE = 10
+POOL_SIZE = 25
+
+SECTION_SCHEMA = {
+    "type": "array", "items": {"type": "object", "required": ["start", "scores", "summary"],
+    "properties": {
+        "start": {"type": "number"}, "summary": {"type": "string"},
+        "scores": {"type": "object", "required": list(VIBES[1:]), "properties": {
+            vibe: {"type": "integer", "minimum": 0, "maximum": 100} for vibe in VIBES[1:]}},
+    }},
+}
+
+
+def save_json(path: Path, data: dict) -> None:
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as pending:
+        json.dump(data, pending, indent=2)
+    Path(pending.name).replace(path)
+
+
+def sections(words: list[dict]) -> list[dict]:
+    duration = max(w["end"] for w in words)
+    starts = sorted({90 * int(w["start"] // 90) for w in words})
+    return [{"start": start, "end": min(start + 90, duration)} for start in starts]
+
+
+def map_request(bounds: list[dict]) -> str:
+    return ("Score each of these transcript sections for every vibe from 0 to 100. "
+            "Copy its exact start time and summarize it in at most 12 words.\n"
+            + json.dumps(bounds))
+
+
+def scored_sections(bounds: list[dict], rows: list[dict]) -> list[dict]:
+    indexed = {row["start"]: row for row in rows}
+    if set(indexed) != {s["start"] for s in bounds} or len(rows) != len(bounds):
+        raise ValueError("The moment map did not cover the requested sections.")
+    result = []
+    for section in bounds:
+        row = indexed[section["start"]]
+        scores = {v: row["scores"][v] for v in VIBES[1:]}
+        if any(type(score) is not int or not 0 <= score <= 100 for score in scores.values()):
+            raise ValueError("Invalid moment map score.")
+        result.append({**section, "scores": scores, "summary": " ".join(row["summary"].split()[:12])})
+    return result
+
+
+def overlaps(clip: dict, other: dict) -> bool:
+    return clip["start"] < other["end"] and other["start"] < clip["end"]
+
+
+def rank_sections(moment_map: list[dict], vibes: list[str], shown: list[dict]) -> list[dict]:
+    budget = min(20, max(6, math.ceil(len(moment_map) / 10)))
+    eligible = [s for s in moment_map if not any(overlaps(s, clip) for clip in shown)]
+
+    def score(section: dict) -> int:
+        scores = section["scores"]
+        return sum(scores[v] for v in vibes) if vibes else max(scores.values())
+
+    ranked = sorted(eligible, key=lambda s: (-score(s), s["start"]))
+    return sorted(ranked[:budget], key=lambda s: s["start"])
+
+
+def append_clips(selection: dict, additions: list[dict]) -> None:
+    shown = selection["clips"]
+    for clip in additions:
+        shown.append({**clip, "index": len(shown) + 1, "duration": round(clip["end"] - clip["start"], 3)})
+
+
+def reveal_page(selection: dict) -> int:
+    reserve = selection.get("reserve", [])
+    page = reserve[:PAGE_SIZE]
+    append_clips(selection, page)
+    selection["reserve"] = reserve[len(page):]
+    return len(page)

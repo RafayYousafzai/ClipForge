@@ -163,6 +163,53 @@ class ServerTest(unittest.TestCase):
         render.finish()
         self.await_status(job, "done")
 
+    def test_more_from_done_and_free_page_from_picker(self) -> None:
+        job = self.submit(clips="1")
+        base = f"/api/jobs/{job}"
+        self.await_status(job, "running")
+        self.assertEqual(self.client.post(base + "/more", json={"vibes": []}).status_code, 409)
+        initial = {**self.candidate_event(10), "reserve_count": 15}
+        self.processes[0].progress.write_text(json.dumps(initial) + "\n")
+        self.processes[0].finish()
+        self.await_process_count(2)
+        render = self.processes[1]
+        result = {**initial["candidates"][0], "filename": "01-comedy.mp4"}
+        render.output.mkdir()
+        (render.output / result["filename"]).write_bytes(b"original")
+        render.progress.write_text(json.dumps({"stage": "render", "clip": 1, "result": result})
+                                   + '\n{"stage":"done","pct":100}\n')
+        render.finish()
+        done = self.await_status(job, "done")
+        self.assertEqual(self.client.post(base + "/more", json={"vibes": ["wrong"]}).status_code, 422)
+        query = {"vibes": ["funny", "educational"], "instructions": "-specific payoff"}
+        self.assertEqual(self.client.post(base + "/more", json=query).status_code, 202)
+        self.await_process_count(3)
+        targeted = self.processes[2]
+        self.assertIn("--more", targeted.command)
+        self.assertIn("--vibes=funny,educational", targeted.command)
+        self.assertIn("--instructions=-specific payoff", targeted.command)
+        self.assertEqual(self.client.get(base).json()["clips"], done["clips"])
+        targeted.progress.write_text(json.dumps({**self.candidate_event(11), "reserve_count": 15, "new_from": 11}) + "\n")
+        targeted.finish()
+        picked = self.await_status(job, "awaiting_choice")
+        self.assertEqual((len(picked["candidates"]), picked["new_from"], picked["reserve_count"]), (11, 11, 15))
+        self.assertEqual(self.client.post(base + "/show-more").status_code, 202)
+        self.await_process_count(4)
+        page = self.processes[3]
+        self.assertIn("--show-more", page.command)
+        page.progress.write_text(json.dumps({**self.candidate_event(21), "reserve_count": 5, "new_from": 11}) + "\n")
+        page.finish()
+        paged = self.await_status(job, "awaiting_choice")
+        self.assertEqual((len(paged["candidates"]), paged["reserve_count"]), (21, 5))
+        self.assertEqual(paged["clips"], done["clips"])
+        self.assertEqual(self.client.post(base + "/render", json={"clips": [1, 21]}).status_code, 202)
+        self.await_process_count(5)
+        latest = self.processes[4]
+        self.assertEqual(latest.command[latest.command.index("--only") + 1], "21")
+        latest.progress.write_text('{"stage":"done","pct":100}\n')
+        latest.finish()
+        self.assertEqual(self.await_status(job, "done")["clips"], done["clips"])
+
     def test_cancel_queued_and_running(self) -> None:
         first = self.submit()
         self.await_status(first, "running")

@@ -54,7 +54,8 @@ class WebPipelineTest(unittest.TestCase):
         second = {**pick, "title": "Later", "score": 80, "start": 3, "end": 4}
         def respond(prompt: str, schema: dict, model: str, **kwargs: int) -> dict:
             if model == "opus":
-                return {"clips": [second, pick], "suggested": suggestion}
+                return {"clips": [second, pick], "suggested": suggestion, "moment_map": [
+                    {"start": 0, "summary": "Two punchlines", "scores": {v: 80 for v in cli.VIBES[1:]}}]}
             self.assertEqual(model, "sonnet")
             candidate = second if "Later." in prompt else pick
             return {"keep": True, "start": candidate["start"], "end": candidate["end"]}

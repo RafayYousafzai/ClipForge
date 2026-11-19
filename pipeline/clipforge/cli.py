@@ -1,5 +1,6 @@
 """clipforge <video> — long video in, a few polished vertical clips out."""
 import argparse
+import fcntl
 import hashlib
 import json
 import re
@@ -12,10 +13,10 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import media, reframe, signals, transcribe
+from . import media, moments, reframe, signals, transcribe
 from .captions import localize
 from .edit import FPS, edit_words, token
-from .select_clips import VIBES, prepare_clips, review_clips, select_clips
+from .select_clips import VIBES, build_moment_map, prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
@@ -87,7 +88,7 @@ def download(url: str, progress: Progress | None = None) -> Path:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("video", help="local video or HTTP(S) link")
+    ap.add_argument("video", help="local video, HTTP(S) link, or cached job directory for --more/--show-more")
     ap.add_argument("--vibe", choices=VIBES, default="auto")
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
     ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
@@ -102,14 +103,19 @@ def main() -> None:
     ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
     ap.add_argument("--music", type=Path)
     ap.add_argument("--instructions", default="")
-    ap.add_argument("--model", default="opus", help="Claude model alias for clip selection")
+    ap.add_argument("--model", help="selection model (default: opus for analysis, sonnet for --more)")
     ap.add_argument("--editor-model", default="sonnet", help="Claude model alias for polishing moments")
     phase = ap.add_mutually_exclusive_group()
     phase.add_argument("--only", metavar="I,J,K", help="render these one-based ranks from cached clips.json")
     ap.add_argument("--selection-file", type=Path, help="save or reuse this job’s selection snapshot")
     ap.add_argument("--reselect", action="store_true", help="ignore cached clip picks")
     phase.add_argument("--select-only", action="store_true", help="stop after picking clips")
+    phase.add_argument("--more", action="store_true", help="find additional picks in cached transcript sections")
+    phase.add_argument("--show-more", action="store_true", help="reveal the next ten cached picks for free")
+    ap.add_argument("--vibes", default="", help="comma-separated vibes for --more")
+    ap.add_argument("--request-id", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    args.model = args.model or ("sonnet" if args.more else "opus")
 
     progress = Progress(args.progress_file)
     try:
@@ -129,21 +135,40 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
     if not 0 < args.min <= args.max:
         raise ValueError("Require 0 < --min <= --max")
     remote = args.video.lower().startswith(("http://", "https://"))
-    if args.only is None:
+    using_cache = args.only is not None or args.more or args.show_more
+    if args.vibes and not args.more:
+        raise ValueError("--vibes requires --more")
+    if using_cache and args.reselect:
+        raise ValueError("Cached operations cannot be combined with --reselect")
+    if not using_cache:
         progress.emit("download", 0, "Downloading source video" if remote else "Opening local video")
     if remote:
-        src = (media.download_path(ROOT / "input", args.video) if args.only is not None
+        src = (media.download_path(ROOT / "input", args.video) if using_cache
                else download(args.video, progress))
     else:
         src = Path(args.video).resolve()
-    if not src.is_file():
+    snapshot = args.selection_file
+    if (args.more or args.show_more) and src.is_dir():
+        snapshot = snapshot or src / "clips.json"
+        if not snapshot.is_file():
+            raise ValueError("No cached selection in this job directory.")
+        job = json.loads(snapshot.read_text()).get("source_id", src.name)
+    elif src.is_file():
+        job = f"{slug(src.stem)}-{file_id(src)}"
+    elif (args.more or args.show_more) and snapshot and snapshot.is_file():
+        job = json.loads(snapshot.read_text())["source_id"]
+    else:
         raise ValueError(f"Video file does not exist: {src}")
-    job = f"{slug(src.stem)}-{file_id(src)}"
     work = WORK_DIR / job
-    picks_file = args.selection_file or work / "clips.json"
+    picks_file = snapshot or work / "clips.json"
+    if args.more or args.show_more:
+        if not work.is_dir():
+            raise ValueError("No cached analysis. Analyze the video first.")
+        with (work / "selection.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            extend_selection(args, progress, work, picks_file)
+        return
     if args.only is not None:
-        if args.reselect:
-            raise ValueError("--only requires cached picks and cannot be combined with --reselect")
         if not picks_file.is_file():
             raise ValueError("No cached selection. Run --select-only first.")
         cached = json.loads(picks_file.read_text())
@@ -156,13 +181,12 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
         language, mixed = cached["settings"][2:4]
         if cached.get("source_id", job) != job:
             raise ValueError("The cached selection belongs to a different source video.")
-        cache = work / cached.get("words_file", f"{language}/words.json")
-        if "words_file" not in cached and not cache.is_file():
-            cache = work / "words.json"
-        words = json.loads(cache.read_text())
+        words = json.loads(words_path(work, cached).read_text())
     else:
         work.mkdir(parents=True, exist_ok=True)
-        clips, words, language, mixed = analyze(args, progress, src, work, count)
+        with (work / "selection.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            clips, words, language, mixed = analyze(args, progress, src, work, count)
         if args.select_only or not clips:
             return
         indices = list(range(1, len(clips) + 1))
@@ -216,22 +240,23 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
     progress.emit("select", 30, "Selecting moments")
-    settings = [7, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
+    settings = [8, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
+    # The source-level baseline can seed a new web job after another job has paged or searched.
+    baseline = work / "initial_clips.json"
     cached = {}
     if not args.reselect:
         if args.selection_file and args.selection_file.is_file():
             snapshot = json.loads(args.selection_file.read_text())
             if snapshot.get("source_id") == work.name and snapshot.get("settings") == settings:
                 cached = snapshot
-        if not cached and picks_file.is_file():
-            cached = json.loads(picks_file.read_text())
+        fallback = baseline if args.selection_file and baseline.is_file() else picks_file
+        if not cached and fallback.is_file():
+            cached = json.loads(fallback.read_text())
+    moment_map = read_map(work, cache, args.selection_file or picks_file)
+    target = args.selection_file or picks_file
+    targets = {target}
     if isinstance(cached, dict) and cached.get("settings") == settings:
-        clips = cached["clips"]
-        suggested = cached["meta"]["suggested"]
-        laugh_count = cached["meta"].get("laugh_count")
-        if laugh_count is None:
-            ensure_audio()
-            laugh_count = len(signals.detect_reactions(audio, words))
+        selection = cached
     else:
         ensure_audio()
         reactions = signals.detect_reactions(audio, words)
@@ -242,40 +267,158 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         audio.unlink()
         log(f"asking Claude ({args.model}) to select moments...")
         suggested = {}
-        candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions,
+        new_sections = [] if moment_map is None else None
+        candidates = select_clips(words, moments.POOL_SIZE, args.min, args.max, args.model, args.instructions,
                                   hinglish=language == "hi" or mixed, reactions=reactions,
-                                  vibe=args.vibe, suggested=suggested)
+                                  vibe=args.vibe, suggested=suggested, moment_map=new_sections)
+        if new_sections is not None:
+            moment_map = store_map(work, cache, new_sections)
 
         def polishing(i: int, total: int) -> None:
             message = f"Polishing moment {i}/{total}"
             progress.emit("select", 33 + 6 * i // total, message)
             log(message)
 
-        reviewed = review_clips(candidates, words, reactions, args.editor_model, args.cold_open,
+        # Overlapping windows on long sources may nominate the same moment twice.
+        shortlist: list[dict] = []
+        for candidate in sorted(candidates, key=lambda c: -c["score"]):
+            if not any(moments.overlaps(candidate, other) for other in shortlist):
+                shortlist.append(candidate)
+                if len(shortlist) == moments.POOL_SIZE:
+                    break
+        reviewed = review_clips(shortlist, words, reactions, args.editor_model, args.cold_open,
                                 args.min, args.max, polishing)
-        clips = prepare_clips(reviewed, words, info["duration"], count, reactions)
-    clips = [{**c, "index": rank, "duration": round(c["end"] - c["start"], 3)}
-             for rank, c in enumerate(clips[:10], 1)]
-    suggested = {**suggested, "count": min(suggested["count"], len(clips))}
-    selection = {"settings": settings, "source_id": work.name, "words_file": str(cache.relative_to(work)),
-                 "meta": {"suggested": suggested, "laugh_count": laugh_count}, "clips": clips}
-    # Write the snapshot from this analysis, even if another CLI shares the source.
-    for target in {picks_file, args.selection_file or picks_file}:
-        with tempfile.NamedTemporaryFile("w", dir=target.parent, delete=False) as pending:
-            json.dump(selection, pending, indent=2)
-        Path(pending.name).replace(target)
+        pool = prepare_clips(reviewed, words, info["duration"], moments.POOL_SIZE if count else None,
+                             reactions, cap=moments.POOL_SIZE)
+        selection = {"settings": settings, "source_id": work.name, "words_file": str(cache.relative_to(work)),
+                     "meta": {"suggested": suggested, "laugh_count": laugh_count, "reactions": reactions},
+                     "clips": [], "reserve": pool}
+        moments.reveal_page(selection)
+        suggested["count"] = min(suggested["count"], len(selection["clips"]))
+        targets.update((baseline, picks_file))
+    for snapshot in targets:
+        moments.save_json(snapshot, selection)
+    if moment_map is not None:
+        for directory in {snapshot.parent for snapshot in targets} - {cache.parent}:
+            moments.save_json(directory / "moment_map.json", moment_map)
     audio.unlink(missing_ok=True)
+    emit_picks(progress, selection, f"Found {len(selection['clips'])} moments")
+    clips = selection["clips"]
+    if not clips:
+        progress.emit("done", 100, "No suitable moments found")
+    return clips[:count or moments.PAGE_SIZE], words, language, mixed
+
+
+def words_path(work: Path, selection: dict) -> Path:
+    if "words_file" in selection:
+        return work / selection["words_file"]
+    language = selection["settings"][2]
+    localized = work / language / "words.json"
+    return localized if localized.is_file() else work / "words.json"
+
+
+def read_map(work: Path, cache: Path, target: Path) -> dict | None:
+    for path in (target.with_name("moment_map.json"), cache.with_name("moment_map.json")):
+        if path.is_file():
+            data = json.loads(path.read_text())
+            if data.get("source_id") == work.name and data.get("words_file") == str(cache.relative_to(work)):
+                return data
+    return None
+
+
+def store_map(work: Path, cache: Path, sections: list[dict]) -> dict:
+    data = {"source_id": work.name, "words_file": str(cache.relative_to(work)), "sections": sections}
+    moments.save_json(cache.with_name("moment_map.json"), data)
+    return data
+
+
+def emit_picks(progress: Progress, selection: dict, message: str) -> None:
     fields = ("index", "title", "hook", "score", "reason", "start", "end", "duration")
-    candidates = [{k: clip[k] for k in fields} for clip in clips]
-    progress.emit("pick", 40, f"Found {len(clips)} moments", suggested=suggested,
-                  candidates=candidates, laugh_count=laugh_count)
+    clips = selection["clips"]
+    candidates = [{k: c[k] for k in fields} for c in clips]
+    progress.emit("pick", 40, message, candidates=candidates, suggested=selection["meta"]["suggested"],
+                  laugh_count=selection["meta"].get("laugh_count"), reserve_count=len(selection.get("reserve", [])),
+                  new_from=selection.get("new_from"), added=selection.get("added"))
+    log(message)
     for c in clips:
         log(f"  #{c['index']} {c['title']} [{c['score']}] {c['start']:.1f}–{c['end']:.1f}s "
             f"({c['duration']:.1f}s)  “{c['hook']}” — {c['reason']}")
+    suggested = selection["meta"]["suggested"]
     log(f"  Recommended: {suggested['count']} clips — {suggested['why']}")
-    if not clips:
-        progress.emit("done", 100, "No suitable moments found")
-    return clips, words, language, mixed
+
+
+def extend_selection(args: argparse.Namespace, progress: Progress, work: Path, target: Path) -> None:
+    source = target if target.is_file() else work / "clips.json"
+    if not source.is_file():
+        raise ValueError("No cached selection. Analyze the video first.")
+    selection = json.loads(source.read_text())
+    if selection.get("source_id", work.name) != work.name:
+        raise ValueError("The cached selection belongs to a different source video.")
+    # Before per-job snapshots, the shared cache stored unnumbered clips.
+    for i, clip in enumerate(selection["clips"], 1):
+        clip.setdefault("index", i)
+        clip.setdefault("duration", round(clip["end"] - clip["start"], 3))
+    original_events = target.parent / "progress.jsonl"
+    if source != target and original_events.is_file():
+        for line in original_events.read_text().splitlines():
+            event = json.loads(line)
+            if "result" in event:
+                rank = event["clip"]
+                if not 1 <= rank <= len(selection["clips"]) or selection["clips"][rank - 1]["title"] != event["result"]["title"]:
+                    raise ValueError("The original selection for this render is unavailable.")
+    if args.request_id and selection.get("request_id") == args.request_id:
+        emit_picks(progress, selection, selection["message"])
+        return
+    if args.show_more:
+        added = moments.reveal_page(selection)
+    else:
+        vibes = list(dict.fromkeys(v.strip() for v in args.vibes.split(",") if v.strip()))
+        if any(v not in VIBES[1:] for v in vibes):
+            raise ValueError("Unknown vibe. Choose from " + ", ".join(VIBES[1:]))
+        added = find_more(args, progress, work, target, selection, vibes)
+    message = f"Added {added} more moments" if added else "No additional moments found"
+    selection.update(request_id=args.request_id, message=message, added=added)
+    moments.save_json(target, selection)
+    emit_picks(progress, selection, message)
+
+
+def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: Path,
+              selection: dict, vibes: list[str]) -> int:
+    cache = words_path(work, selection)
+    words = json.loads(cache.read_text())
+    moment_map = read_map(work, cache, target)
+    if moment_map is None:
+        progress.emit("select", 30, "Indexing the cached transcript")
+        moment_map = store_map(work, cache, build_moment_map(words))
+    if target.parent != cache.parent:
+        moments.save_json(target.with_name("moment_map.json"), moment_map)
+    shown = selection["clips"]
+    ranked = moments.rank_sections(moment_map["sections"], vibes, shown)
+    if not ranked:
+        return 0
+    progress.emit("select", 32, f"Searching {len(ranked)} transcript sections")
+    excerpt = [w for w in words if any(s["start"] <= w["start"] and w["end"] <= s["end"] for s in ranked)]
+    if not excerpt:
+        return 0
+    _, cold_open, language, mixed, _, lo, hi = selection["settings"][:7]
+    reactions = [(max(lo, s["start"]), min(hi, s["end"])) for lo, hi in selection["meta"].get("reactions", [])
+                 for s in ranked if lo < s["end"] and s["start"] < hi]
+    suggested: dict = {}
+    picks = select_clips(excerpt, moments.PAGE_SIZE, lo, hi, args.model, args.instructions,
+                         hinglish=language == "hi" or mixed, vibe=", ".join(vibes) or "auto",
+                         reactions=reactions, suggested=suggested, excerpts=ranked)
+    excluded = shown + selection.get("reserve", [])
+    picks = [p for p in picks if any(s["start"] <= p["start"] < p["end"] <= s["end"] for s in ranked)
+             and not any(moments.overlaps(p, old) for old in excluded)]
+    reviewed = review_clips(picks, excerpt, reactions, args.editor_model, cold_open, lo, hi,
+                            lambda i, n: progress.emit("select", 34 + 5 * i // n, f"Polishing moment {i}/{n}"))
+    additions = prepare_clips(reviewed, words, max(w["end"] for w in words), None, reactions,
+                              excluded=excluded, within=ranked)
+    if additions:
+        selection["new_from"] = len(shown) + 1
+        moments.append_clips(selection, additions)
+        selection["meta"]["suggested"] = {**suggested, "count": min(suggested["count"], len(additions))}
+    return len(additions)
 
 
 def render_movie(command: list[str], on_progress: Callable[[int], None]) -> None:
