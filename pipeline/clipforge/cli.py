@@ -93,8 +93,8 @@ def main() -> None:
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
     ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
     ap.add_argument("-n", "--num-clips", default="auto", metavar="auto|N")
-    ap.add_argument("--min", type=int, default=20, help="min clip length (s)")
-    ap.add_argument("--max", type=int, default=45, help="max clip length (s)")
+    ap.add_argument("--min", type=int, default=20, help="lower clip length target (s)")
+    ap.add_argument("--max", type=int, default=45, help="upper clip length target (s)")
     ap.add_argument("--captions", choices=["roman", "native", "english"], default="roman")
     ap.add_argument("--lang", help="Whisper language code, e.g. hi or en")
     ap.add_argument("--debug-frames", action="store_true", help="write annotated layout previews")
@@ -240,7 +240,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
     progress.emit("select", 30, "Selecting moments")
-    settings = [8, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
+    settings = [9, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
     # The source-level baseline can seed a new web job after another job has paged or searched.
     baseline = work / "initial_clips.json"
     cached = {}
@@ -289,7 +289,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         reviewed = review_clips(shortlist, words, reactions, args.editor_model, args.cold_open,
                                 args.min, args.max, polishing)
         pool = prepare_clips(reviewed, words, info["duration"], moments.POOL_SIZE if count else None,
-                             reactions, cap=moments.POOL_SIZE)
+                             reactions, max_len=args.max, cap=moments.POOL_SIZE)
         selection = {"settings": settings, "source_id": work.name, "words_file": str(cache.relative_to(work)),
                      "meta": {"suggested": suggested, "laugh_count": laugh_count, "reactions": reactions},
                      "clips": [], "reserve": pool}
@@ -413,7 +413,7 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
     reviewed = review_clips(picks, excerpt, reactions, args.editor_model, cold_open, lo, hi,
                             lambda i, n: progress.emit("select", 34 + 5 * i // n, f"Polishing moment {i}/{n}"))
     additions = prepare_clips(reviewed, words, max(w["end"] for w in words), None, reactions,
-                              excluded=excluded, within=ranked)
+                              max_len=hi, excluded=excluded, within=ranked)
     if additions:
         selection["new_from"] = len(shown) + 1
         moments.append_clips(selection, additions)

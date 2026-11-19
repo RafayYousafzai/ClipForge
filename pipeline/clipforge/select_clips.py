@@ -49,6 +49,17 @@ SCHEMA = {
     "required": ["clips", "suggested"],
 }
 
+def hard_max(max_len: int) -> float:
+    return min(120, 1.5 * max_len)
+
+
+def length_guidance(min_len: int, max_len: int) -> str:
+    return (f"Target about {min_len}–{max_len} s, but natural boundaries win: start where the "
+            "topic/story begins, end right after the payoff. Never pad to reach a length. "
+            "Never cut a thought to stay under it. Skip stories whose natural duration "
+            f"falls outside 10–{hard_max(max_len):g} s.")
+
+
 PROMPT = """You are a world-class short-form video editor (TikTok / Reels / Shorts).
 Below is a timestamped transcript of a long video. Each line starts with [seconds].
 
@@ -56,7 +67,7 @@ Pick {count} to turn into standalone vertical clips. Quality over quantity:
 if only fewer moments are genuinely great, return fewer.
 
 Rules for a great clip:
-- {min_len}-{max_len} seconds long.
+- {length_guidance}
 - The first 3 seconds must hook: a bold claim, a question, a surprising fact, tension or a story opening.
 - Fully self-contained: a viewer with zero context understands it. No dangling "as I said earlier".
 - Has a payoff: an insight, punchline, answer or emotional peak. End right after the payoff.
@@ -135,7 +146,7 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
                  on_progress: Callable[[int, int], None] | None = None) -> list[dict]:
     number = {"type": "number"}
     bounds = {"start": number, "end": number}
-    properties = {**bounds, "keep": {"type": "boolean"}}
+    properties = {**bounds, "keep": {"type": "boolean"}, "boundary_reason": {"type": "string", "minLength": 1}}
     teaser_request = ""
     if cold_open:
         properties["teaser"] = {"anyOf": [{"type": "null"}, {"type": "object",
@@ -150,23 +161,31 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
         prompt = (f"Tighten this candidate ({pick['start']} to {pick['end']} seconds): {pick['title']}. "
                   "Start on the first line that hooks. Drop setup the viewer doesn't need. "
                   "End right after the payoff, about 0.5–1.5s into any audience reaction. "
-                  f"Aim for {min_len}–{max_len}s. Return absolute source seconds for start and end, "
+                  f"{length_guidance(min_len, max_len)} Explain why the story starts and ends there in boundary_reason. "
+                  "Return absolute source seconds for start and end, "
                   f"and keep=true only if the clip is genuinely great. {teaser_request}\n"
                   + marked_transcript(context, reactions, lo, hi))
         for attempt in range(2):
             try:
                 edit = ask_claude(prompt, schema, model, timeout=180)
+                reason = edit["boundary_reason"].strip()
+                if not reason:
+                    raise ValueError("Missing boundary reason")
                 if edit["keep"] is False:
+                    print(f"{pick['title']} rejected, boundary_reason: {reason}", flush=True)
                     return None
                 if edit["keep"] is not True or not lo <= edit["start"] < edit["end"] <= hi:
                     raise ValueError("Invalid editor response")
                 teaser = edit.get("teaser") if cold_open else None
                 if teaser is not None and not edit["start"] <= teaser["start"] < teaser["end"] <= edit["end"]:
                     raise ValueError("Invalid teaser interval")
-                return {**pick, "start": edit["start"], "end": edit["end"], "teaser": teaser}
+                print(f"{pick['title']} [{edit['start']:g}–{edit['end']:g}s] boundary_reason: {reason}", flush=True)
+                return {**pick, "boundary_reason": reason, "start": edit["start"], "end": edit["end"], "teaser": teaser}
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 if attempt:
-                    return pick
+                    reason = "Editor unavailable. Kept the original selection boundaries."
+                    print(f"{pick['title']} boundary_reason: {reason}", flush=True)
+                    return {**pick, "boundary_reason": reason}
 
     total = len(candidates)
     reviewed: list[dict | None] = [None] * total
@@ -189,7 +208,7 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
     end = max(w["end"] for w in words)
     windows = [(words, 0, math.inf)]
     if excerpts is None and end > 3600:
-        overlap = max(90, max_len + 5)
+        overlap = max(90, hard_max(max_len) + 5)
         width = max(1200, 2 * overlap)
         windows = []
         start = 0
@@ -212,7 +231,7 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                     [w for w in window if s["start"] <= w["start"] < s["end"]], reactions or [], s["start"], s["end"])
                 for s in excerpts)
         prompt = PROMPT.format(count=f"up to {n or POOL_SIZE} ranked candidates",
-                               min_len=min_len, max_len=max_len, transcript=transcript,
+                               length_guidance=length_guidance(min_len, max_len), transcript=transcript,
                                vibe_guidance=("Pick whatever moments are strongest." if vibe == "auto"
                                               else f"User wants {vibe} moments."),
                                language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
@@ -248,8 +267,8 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
     return picks
 
 
-def snap_to_words(clip: dict, words: list[dict], duration: float, pad: float = 0.15) -> dict:
-    """Snap to complete speech intervals, padding only into surrounding silence."""
+def snap_to_words(clip: dict, words: list[dict], duration: float) -> dict:
+    """Snap the selected boundaries to complete speech intervals."""
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("Video duration must be finite and positive")
     intervals: list[tuple[float, float]] = []
@@ -266,15 +285,11 @@ def snap_to_words(clip: dict, words: list[dict], duration: float, pad: float = 0
     first = min(range(len(intervals)), key=lambda i: abs(intervals[i][0] - clip["start"]))
     last = min(range(first, len(intervals)), key=lambda i: abs(intervals[i][1] - clip["end"]))
     start, end = intervals[first][0], intervals[last][1]
-    # Share silence between adjacent clips. Re-snapping a cached clip is idempotent.
-    left = (intervals[first - 1][1] + start) / 2 if first else 0.0
-    right = (end + intervals[last + 1][0]) / 2 if last + 1 < len(intervals) else duration
-    return {**clip, "start": max(start - max(0, pad), left),
-            "end": min(end + max(0, pad) + 0.25, right)}
+    return {**clip, "start": start, "end": end}
 
 
 def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int | None,
-                  reactions: list[Reaction] | None = None, *, cap: int = PAGE_SIZE,
+                  reactions: list[Reaction] | None = None, *, max_len: int = 45, cap: int = PAGE_SIZE,
                   excluded: list[dict] | None = None, within: list[dict] | None = None) -> list[dict]:
     selected: list[dict] = []
     for pick in sorted(picks, key=lambda c: -c["score"]):
@@ -286,7 +301,7 @@ def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: 
         if any(lo <= target <= hi for lo, hi in reactions or ()):
             crossing = [w["end"] for w in words if w["start"] < target < w["end"]]
             clip["end"] = min(duration, max([target, *crossing]))
-        if clip["end"] <= clip["start"]:
+        if not 10 <= clip["end"] - clip["start"] <= hard_max(max_len):
             continue
         if teaser := clip.get("teaser"):
             line = [w for w in words if w["start"] < teaser["end"] and w["end"] > teaser["start"]]

@@ -99,7 +99,7 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
     <div className="settings">
       <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
       <Options label="Vibe" choices={vibes} initial="auto" value={vibe} onChange={setVibe} />
-      <Options label="Length" choices={lengths} initial="medium" value={length} onChange={setLength} />
+      <Options label="Target length" choices={lengths} initial="medium" value={length} onChange={setLength} />
       <Options label="Caption style" choices={styles} initial="bold" value={style} onChange={setStyle} previews />
       <Options label="Captions language" choices={languages} initial="auto" value={language} onChange={setLanguage} />
     </div>

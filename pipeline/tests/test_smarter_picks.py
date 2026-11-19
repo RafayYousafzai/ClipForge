@@ -62,13 +62,14 @@ class SmarterPicksTest(unittest.TestCase):
                 gate.wait()
             if index == 0 or (index == 1 and attempts[index] == 1):
                 raise subprocess.TimeoutExpired("claude", timeout)
-            return {"keep": index != 2, "start": 2, "end": 3}
+            return {"boundary_reason": "Setup through payoff.", "keep": index != 2, "start": 2, "end": 3}
 
         ask.side_effect = editor
         progress = Mock()
         result = review_clips(picks, [], [], "sonnet", False, 1, 5, progress)
         self.assertEqual(attempts, [2, 2, 1, 1, 1, 1])
-        self.assertEqual(result[0], picks[0])
+        self.assertEqual(result[0], {**picks[0], "boundary_reason":
+                                     "Editor unavailable. Kept the original selection boundaries."})
         self.assertEqual([(p["title"], p["start"]) for p in result[1:]],
                          [(f"title{i}", 2) for i in (1, 3, 4, 5)])
         self.assertEqual([c.args for c in progress.call_args_list], [(i, 6) for i in range(1, 7)])
@@ -78,7 +79,7 @@ class SmarterPicksTest(unittest.TestCase):
         words = [{"text": text, "start": t, "end": t + 2} for text, t in
                  [("outside", 0), ("setup", 22), ("hook", 40), ("payoff", 50), ("later", 80)]]
         pick = {"title": "story", "score": 90, "start": 40, "end": 55}
-        edit = {"start": 40.1, "end": 53, "keep": True, "teaser": {"start": 50.1, "end": 52}}
+        edit = {"boundary_reason": "Hook through reaction.", "start": 40.1, "end": 53, "keep": True, "teaser": {"start": 50.1, "end": 52}}
         ask.side_effect = [edit, {**edit, "keep": False}]
         reactions = [(52, 54)]
         reviewed = review_clips([pick, pick], words, reactions, "opus", True, 10, 20)
@@ -87,12 +88,26 @@ class SmarterPicksTest(unittest.TestCase):
         self.assertEqual(model, "opus")
         self.assertIn("[52.0] (LIKELY AUDIENCE REACTION 2.0s)", prompt)
         self.assertIn("[22.0] setup", prompt)
-        self.assertNotIn("outside", prompt)
+        self.assertNotIn("[0.0] outside", prompt)
         self.assertNotIn("later", prompt)
         clip, = prepare_clips(reviewed, words, 82, 1, reactions)
         self.assertEqual(clip["teaser"], {"start": 50, "end": 52})
+        self.assertEqual(clip["boundary_reason"], "Hook through reaction.")
         self.assertEqual(clip["end"], 53)
-        self.assertLess(clip["start"], 40)
+        self.assertEqual(clip["start"], 40)
+
+    def test_natural_story_length_and_hard_limits(self) -> None:
+        for max_len, seconds, keep in [(45, 18, True), (45, 55, True), (45, 10, True),
+                                       (45, 9.9, False), (45, 67.5, True), (45, 67.6, False),
+                                       (90, 120, True), (90, 120.1, False)]:
+            with self.subTest(max_len=max_len, seconds=seconds):
+                end = 20 + seconds
+                words = [{"text": text, "start": start, "end": stop} for text, start, stop in
+                         [("Before.", 16, 19), ("Setup.", 20, 21), ("Payoff.", end - 1, end),
+                          ("After.", end + 1, end + 2)]]
+                pick = {"title": "Story", "score": 90, "start": 20.1, "end": end - 0.1}
+                clips = prepare_clips([pick], words, end + 3, 1, max_len=max_len)
+                self.assertEqual([(c["start"], c["end"]) for c in clips], [(20, end)] if keep else [])
 
     def test_teaser_precedes_jumpcut_story_and_repeats_caption(self) -> None:
         words = [{"text": "hook", "start": 10, "end": 11},

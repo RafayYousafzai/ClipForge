@@ -47,21 +47,21 @@ class WebPipelineTest(unittest.TestCase):
         work = cli.WORK_DIR / f"talk-{cli.file_id(src)}"
         work.mkdir(parents=True)
         (work / "language-decision.json").write_text('{"language":"en","mixed":false}')
-        (work / "words.json").write_text('[{"text":"Hello","start":1,"end":2},{"text":"Later","start":3,"end":4}]')
+        (work / "words.json").write_text('[{"text":"Hello","start":1,"end":12},{"text":"Later","start":15,"end":30}]')
         suggestion = {"count": 1, "vibe": "funny", "why": "Clear punchlines"}
-        pick = {"title": "Hello", "hook": "Wait for it", "emphasis": ["Hello"], "start": 1, "end": 2,
+        pick = {"title": "Hello", "hook": "Wait for it", "emphasis": ["Hello"], "start": 1, "end": 12,
                 "score": 91, "reason": "Quick payoff"}
-        second = {**pick, "title": "Later", "score": 80, "start": 3, "end": 4}
+        second = {**pick, "title": "Later", "score": 80, "start": 15, "end": 30}
         def respond(prompt: str, schema: dict, model: str, **kwargs: int) -> dict:
             if model == "opus":
                 return {"clips": [second, pick], "suggested": suggestion, "moment_map": [
                     {"start": 0, "summary": "Two punchlines", "scores": {v: 80 for v in cli.VIBES[1:]}}]}
             self.assertEqual(model, "sonnet")
             candidate = second if "Later." in prompt else pick
-            return {"keep": True, "start": candidate["start"], "end": candidate["end"]}
+            return {"keep": True, "boundary_reason": "Opening to payoff.", "start": candidate["start"], "end": candidate["end"]}
 
         ask = self.enterContext(patch("clipforge.select_clips.ask_claude", side_effect=respond))
-        self.enterContext(patch.object(cli.media, "probe", return_value={"width": 1920, "height": 1080, "fps": 30, "duration": 5}))
+        self.enterContext(patch.object(cli.media, "probe", return_value={"width": 1920, "height": 1080, "fps": 30, "duration": 31}))
         audio = self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
         self.enterContext(patch.object(cli.signals, "detect_reactions", return_value=[]))
         self.enterContext(patch.object(cli.media, "cut_edits"))

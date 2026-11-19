@@ -18,7 +18,7 @@ def section(i: int) -> dict:
 
 
 def pick(start: int, score: int = 90) -> dict:
-    return {"start": start, "end": start + 2, "title": f"Moment {start}", "score": score,
+    return {"start": start, "end": start + 11, "title": f"Moment {start}", "score": score,
             "reason": "Payoff", "hook": "Watch this", "emphasis": [], "reaction_moments": [], "emoji_moments": []}
 
 
@@ -34,12 +34,12 @@ class FindMoreTest(unittest.TestCase):
         self.assertEqual(moments.rank_sections(rows, [], [{"start": 0, "end": 2700}]), [])
 
     def test_editor_and_snapping_cannot_introduce_overlap_or_bridge_sections(self) -> None:
-        words = [{"start": t, "end": t + 2, "text": "Word."} for t in (5, 14, 25, 185)]
-        edited = [pick(t) for t in (5, 14, 25)] + [{**pick(25), "end": 187, "score": 99}]
+        words = [{"start": t, "end": t + 11, "text": "Word."} for t in (5, 20, 40, 185)]
+        edited = [pick(t) for t in (5, 20, 40)] + [{**pick(40), "end": 187, "score": 99}]
         clips = prepare_clips(edited, words, 190, None,
                               within=[section(0), section(2)],
-                              excluded=[{"start": 7.1, "end": 14.1}])
-        self.assertEqual([p["title"] for p in clips], ["Moment 25"])
+                              excluded=[{"start": 7.1, "end": 20.1}])
+        self.assertEqual([p["title"] for p in clips], ["Moment 40"])
 
     def test_cache_selection_paging_targeted_search_and_legacy_map(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -64,17 +64,20 @@ class FindMoreTest(unittest.TestCase):
 
             def claude(prompt: str, schema: dict, model: str, **kwargs: int) -> dict:
                 fields = schema["properties"]
+                if "clips" in fields or "keep" in fields:
+                    self.assertIn("Target about 20–45 s, but natural boundaries win", prompt)
                 if "keep" in fields:
+                    self.assertIn("boundary_reason", schema["required"])
                     bounds = re.search(r"candidate \(([\d.]+) to ([\d.]+) seconds\)", prompt)
                     assert bounds is not None
-                    return {"keep": True, "start": float(bounds[1]), "end": float(bounds[2])}
+                    return {"keep": True, "boundary_reason": "Opening to payoff.", "start": float(bounds[1]), "end": float(bounds[2])}
                 if "clips" not in fields:
                     self.assertEqual(model, "sonnet")
                     return {"moment_map": rows}
                 if "moment_map" in fields:
                     self.assertIn("up to 25 ranked candidates", prompt)
                     self.assertEqual(model, "opus")
-                    return {"clips": [pick(2 + 3 * i, 100 - i) for i in range(25)],
+                    return {"clips": [pick(2 + 15 * i, 100 - i) for i in range(25)],
                             "suggested": suggestion, "moment_map": rows}
                 self.assertEqual(model, "sonnet")
                 search_prompts.append(prompt)
@@ -121,7 +124,7 @@ class FindMoreTest(unittest.TestCase):
                     cli.main()
                 clips, ranks = render.call_args.args[5:7]
                 self.assertEqual(ranks, [11, 26])
-                self.assertEqual([clips[i - 1]["title"] for i in ranks], ["Moment 2615", "Moment 74"])
+                self.assertEqual([clips[i - 1]["title"] for i in ranks], ["Moment 2615", "Moment 362"])
             # An independent web job on this source starts with its own first page.
             other = root / "web-job"
             other.mkdir()
