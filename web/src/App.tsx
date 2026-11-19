@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import type { FormEvent } from 'react'
 import './App.css'
 import { Notifications } from './Notifications'
-import { Analysis, Picker, Results, Timeline } from './JobProgress'
+import { Analysis, JobSummary, Picker, Results, Timeline } from './JobProgress'
 import type { Detail, Job, Status } from './JobProgress'
 
 let audio: AudioContext | undefined
@@ -58,7 +58,7 @@ function Options({ label, choices, initial, value, onChange, previews = false }:
 }
 
 async function read<T,>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init)
+  const response = await fetch(typeof url === 'string' && url.startsWith('/') ? window.location.origin + url : url, init)
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     throw new Error(typeof body.detail === 'string' ? body.detail : `Request failed (${response.status})`)
@@ -157,21 +157,61 @@ function FindMore({ reserve, busy, search, reveal, gaming }: {
   const [selected, setSelected] = useState<string[]>([])
   const [instructions, setInstructions] = useState('')
   return <div className="find-more">
-    <fieldset disabled={busy}><legend>Vibes</legend><div className="chips">
+    <fieldset disabled={busy}><legend className="sr-only">Vibes</legend><div className="chips">
       {(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto').map(([v, label]) =>
         <label key={v} className={`chip ${selected.includes(v) ? 'chosen' : ''}`}>
           <input type="checkbox" checked={selected.includes(v)} onChange={e =>
             setSelected(e.target.checked ? [...selected, v] : selected.filter(item => item !== v))} />{label}
         </label>)}
     </div></fieldset>
-    <label className="instruction-label" htmlFor="more-instructions">Instructions <span>(optional)</span></label>
+    <label className="sr-only" htmlFor="more-instructions">Instructions <span>(optional)</span></label>
     <input id="more-instructions" className="instructions" value={instructions} disabled={busy}
       placeholder="What else should we look for?" onChange={e => setInstructions(e.target.value)} />
     <div className="quick-picks">
       <button disabled={busy} onClick={() => search({ vibes: selected, instructions })}>Find more →</button>
-      {reserve > 0 && <button disabled={busy} onClick={reveal}>Show more (free)</button>}
+      <button disabled={busy || reserve === 0} onClick={reveal}>Show more (free)</button>
     </div>
     <small className="muted">Find more scans about 10% of a long transcript. Short videos may use a larger share.</small>
+  </div>
+}
+
+function displayTitle(name: string) {
+  if (/^https?:\/\//i.test(name)) return name
+  const title = name.replace(/\.(mp4|m4v|mov|mkv|webm|avi|mpeg|mpg)$/i, '')
+    .replace(/^(?:[a-z0-9.-]+\.(?:com|net|org)_+)/i, '')
+    .replace(/^YouTube_Media_(?:[\w-]{11}_)?/i, '')
+    .replace(/^[\w-]{11}_(?=.)/, id => /[\d_-]/.test(id.slice(0, -1)) ? '' : id)
+    .replace(/(?:[_ -]\d{3})?[_ -]+(?:\d{3,4}p(?:\d{2})?|[48]k)$/i, '')
+    .replace(/\s*\[[\w-]{11}\]$/, '')
+    .replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return title || 'Untitled video'
+}
+
+function MorePanel({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    function outside(event: PointerEvent) {
+      if (!panel.current?.contains(event.target as Node)) setOpen(false)
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        trigger.current?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [open])
+  return <div className="more-panel" ref={panel}>
+    <button ref={trigger} className="more-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>+ Find more</button>
+    {open && <div className="more-popover">{children}</div>}
   </div>
 }
 
@@ -227,36 +267,36 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
     finally { setPending(false); setConfirm(null) }
   }
   const stage = stageFor(job.status)
+  const done = job.status === 'done'
+  const more = <MorePanel><FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
+    busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} /></MorePanel>
   return <section className="job-view">
     <header className="job-header">
       <button className="text-button" onClick={newJob}>← New job</button>
-      <div className="job-heading"><div><h1>{statusLabel[job.status]}<em>.</em></h1>
-        <p className="job-name" title={job.name}>{job.name}</p></div>
-        <div className="job-actions">{confirm ? <div className="confirm">
+      <div className="job-heading"><h1>{statusLabel[job.status]}<em>.</em></h1>
+        <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p></div>
+      <div className="summary-row">{done && <JobSummary job={job} />}
+        <div className="job-actions"><CopyLink id={job.id} />{confirm ? <div className="confirm">
           <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
           <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
           <button onClick={() => setConfirm(null)}>Keep job</button></div> :
-          <button className="compact-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
-          <CopyLink id={job.id} />
+          <button className="compact-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove'}</button>}
         </div>
       </div>
     </header>
-    <div className="job-grid">
-      <aside className="job-rail" aria-label="Job progress and controls">
+    <div className={done ? undefined : 'job-grid'}>
+      {!done && <aside className="job-rail" aria-label="Job progress and controls">
         <Timeline job={job}>
           <Notifications id={job.id} active={live || job.status === 'awaiting_choice'} />
-          {(job.status === 'done' || stage === 'pick') && <details className="more-panel" key={job.status} open={stage === 'pick'}>
-            <summary>Find more clips</summary><FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
-              busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} />
-          </details>}
+
         </Timeline>
-      </aside>
+      </aside>}
       <section className="job-stage" aria-label={statusLabel[job.status]} key={stage}>
         {(job.error || error) && <p className="notice" role="alert">{error || job.error}</p>}
         {stage === 'analysis' && <Analysis job={job} />}
-        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })} />}
+        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })}>{more}</Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
-        {(stage === 'clips' || stage === 'stopped') && <Results job={job} />}
+        {(stage === 'clips' || stage === 'stopped') && <Results job={job}>{done && more}</Results>}
       </section>
     </div>
   </section>
@@ -326,7 +366,7 @@ export default function App() {
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [id, revision])
 
-  return <><header className="topbar"><div className="top-inner">
+  return <><header className="topbar"><div className={id ? 'top-inner job-width' : 'top-inner'}>
     <a className="brand" href="/" aria-label="ClipForge home"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ClipForge</a>
     <span className="local"><i /> Local workspace</span>
   </div></header>
@@ -346,7 +386,7 @@ export default function App() {
         <ul>{jobs.map(j => <li key={j.id}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
           if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(j.id) }
         }}>
-          <strong>{j.name}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}</span>
+          <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}</span>
         </a></li>)}</ul>}
     </aside>}</main></>
 }

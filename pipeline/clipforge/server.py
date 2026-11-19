@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -506,20 +507,57 @@ def create_app(root: Path = ROOT) -> FastAPI:
     def retry(job_id: str) -> dict:
         return app.state.queue.retry(job_id)
 
+    def source_path(job: dict) -> Path:
+        source = job["source"]
+        if source.lower().startswith(("http://", "https://")):
+            return download_path(root / "input", source)
+        return Path(source)
+
     @app.get("/media/source/{job_id}")
     def source(job_id: str) -> FileResponse:
         queue = app.state.queue
         with queue.changed:
-            source = queue.get(job_id)["source"]
-            if source.lower().startswith(("http://", "https://")):
-                path = download_path(root / "input", source)
-            else:
-                path = Path(source)
+            path = source_path(queue.get(job_id))
             if not path.is_file():
                 raise HTTPException(404, "Source video unavailable.")
             mime = mimetypes.guess_type(path.name)[0] or ""
             return FileResponse(path, media_type=mime if mime.startswith("video/") else "application/octet-stream",
                                 headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/media/{job_id}/{rank}.poster.jpg")
+    def poster(job_id: str, rank: int) -> FileResponse:
+        queue = app.state.queue
+        with queue.changed:
+            job = queue.get(job_id)
+            directory = root / "output" / job_id
+            target = directory / f"{rank:02d}.poster.jpg"
+            if target.is_file():
+                return FileResponse(target)
+            path = source_path(job)
+            if not path.is_file():
+                raise HTTPException(404, "Source video unavailable.")
+            moment = next((c for c in job.get("candidates", []) if c["index"] == rank), None)
+            directory.mkdir(exist_ok=True)
+        if moment is None and "candidates" not in job:
+            # Early jobs stored their selection only in the pipeline cache.
+            from .cli import file_id, slug
+            selection = root / "work" / f"{slug(path.stem)}-{file_id(path)}" / "clips.json"
+            if selection.is_file():
+                clips = json.loads(selection.read_text())["clips"]
+                if 1 <= rank <= len(clips):
+                    moment = clips[rank - 1]
+        if moment is None:
+            raise HTTPException(404, "Clip unavailable.")
+        midpoint = (moment["start"] + moment["end"]) / 2
+        with tempfile.TemporaryDirectory(dir=directory) as pending:
+            frame = Path(pending) / "poster.jpg"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(midpoint), "-i", str(path),
+                            "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=-2:640",
+                            "-q:v", "3", str(frame)], check=True)
+            if not frame.is_file():
+                raise HTTPException(404, "Poster unavailable.")
+            frame.replace(target)
+        return FileResponse(target)
 
     @app.delete("/api/jobs/{job_id}")
     def delete(job_id: str, action: Literal["cancel", "remove"] | None = None) -> dict:

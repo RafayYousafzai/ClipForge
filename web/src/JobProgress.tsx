@@ -24,9 +24,37 @@ const stageIndex: Record<string, number> = { download: 0, transcribe: 1, select:
 const funLines = ['Listening for the punchlines…', 'Counting audience laughs…', 'Following the story…']
 const selectLines = ['Hunting for the perfect hook…', 'Weighing the payoffs…', 'Finding the lines worth replaying…']
 
-function clock(seconds: number) {
+function formatDuration(seconds: number) {
   const total = Math.max(0, Math.floor(seconds))
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+  const minutes = Math.floor(total / 60)
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  if (minutes) return `${minutes}m ${total % 60}s`
+  return `${total}s`
+}
+
+function elapsedTime(job: Detail, end?: number) {
+  const created = Date.parse(job.created_at) / 1000
+  const started = Number.isFinite(created) ? created : job.progress[0]?.at ?? end ?? 0
+  return (end ?? started) - started
+}
+
+function sourceLanguage(event?: EventLine) {
+  if (!event?.language) return undefined
+  if (event.mixed) return 'Hindi / English'
+  try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(event.language) }
+  catch { return event.language }
+}
+
+export function JobSummary({ job }: { job: Detail }) {
+  const end = job.progress[job.progress.length - 1]?.at
+  const language = sourceLanguage(job.progress.find(e => e.language))
+  const reactions = job.progress.find(e => e.laugh_count != null)?.laugh_count
+  const facts = [
+    `${job.clips.length} ${job.clips.length === 1 ? 'clip' : 'clips'}`,
+    end != null && formatDuration(elapsedTime(job, end)), language,
+    reactions != null && reactions <= 300 && `${reactions} ${reactions === 1 ? 'reaction' : 'reactions'}`,
+  ]
+  return <p className="summary-facts" aria-label="Job summary">{facts.filter(Boolean).join(' · ')}</p>
 }
 
 function waiting(job: Detail) {
@@ -69,19 +97,17 @@ export function Timeline({ job, children }: { job: Detail; children: ReactNode }
   let eta = '—'
   if (inQueue) eta = 'In queue'
   else if (current === 3) eta = 'Your choice'
-  else if (current === 0 && last?.eta != null) eta = `≈ ${clock(last.eta - (now - (last.at ?? now)))}`
-  else if (current !== undefined && estimate) eta = elapsed[current] >= estimate ? 'Finishing up' : `≈ ${clock(estimate - elapsed[current])}`
+  else if (current === 0 && last?.eta != null) eta = `≈ ${formatDuration(last.eta - (now - (last.at ?? now)))}`
+  else if (current !== undefined && estimate) eta = elapsed[current] >= estimate ? 'Finishing up' : `≈ ${formatDuration(estimate - elapsed[current])}`
   else if (active) eta = 'Estimating…'
-  const created = Date.parse(job.created_at) / 1000
-  const started = Number.isFinite(created) ? created : events[0]?.at ?? now
-  const total = (active || inQueue ? now : last?.at ?? started) - started
+  const total = elapsedTime(job, active || inQueue ? now : last?.at)
   return <>
     <ol className="steps" aria-label="Job steps">{stages.map((name, i) => {
       const isCurrent = current === i
       const done = seen.has(i) && !isCurrent && (job.status === 'done' ||
         (current !== undefined ? i < current : events.some(e => stageIndex[e.stage] > i || (i === 3 && e.stage === 'queue'))))
       const stageEstimate = estimates[i]
-      const timing = seen.has(i) ? clock(elapsed[i]) : stageEstimate ? `≈ ${clock(stageEstimate)}` : ''
+      const timing = seen.has(i) ? formatDuration(elapsed[i]) : stageEstimate ? `≈ ${formatDuration(stageEstimate)}` : ''
       return <li className={isCurrent ? 'current' : done ? 'complete' : ''} key={name} aria-current={isCurrent ? 'step' : undefined}>
         <span className="step-mark" aria-hidden="true">{done && <svg viewBox="0 0 16 16"><path d="m3 8 3.3 3.3L13 4.7" /></svg>}</span>
         <span>{name}<span className="sr-only">{done ? ', complete' : isCurrent ? ', active' : ', pending'}</span></span>
@@ -93,11 +119,10 @@ export function Timeline({ job, children }: { job: Detail; children: ReactNode }
     <div id="job-details" className={`rail-details ${expanded ? 'expanded' : ''}`}>
       <div className="progress-top"><strong>Overall progress</strong><b>{pct}%</b></div>
       <ProgressBar value={pct} label="Overall progress" moving={active && current !== 3} />
-      <dl className="job-timing"><div><dt>Elapsed</dt><dd>{Number.isFinite(total) ? clock(total) : '—'}</dd></div>
+      <dl className="job-timing"><div><dt>Elapsed</dt><dd>{Number.isFinite(total) ? formatDuration(total) : '—'}</dd></div>
         <div><dt>Step ETA</dt><dd>{eta}</dd></div></dl>
       {(language || laughs != null || content && content !== 'auto') && <ul className="analysis-facts" aria-label="Source details">
-        {language?.language && <li>{language.mixed ? 'Hindi / English' :
-          new Intl.DisplayNames(['en'], { type: 'language' }).of(language.language)}</li>}
+        {language?.language && <li>{sourceLanguage(language)}</li>}
         {laughs != null && <li>{laughs ? `${laughs} likely audience reaction${laughs === 1 ? '' : 's'}` : 'No live audience detected'}</li>}
         {content && content !== 'auto' && <li>{content === 'gaming' ? 'Gaming' : 'Talk / Podcast'}</li>}
       </ul>}
@@ -115,35 +140,99 @@ export function Analysis({ job }: { job: Detail }) {
   const start = events.find(e => e.stage === stage)?.at
   const tick = start ? Math.max(0, Math.floor((Date.now() / 1000 - start) / 5)) : 0
   const snippets = events.filter(e => e.snippet)
-  const feed = useRef<HTMLOListElement>(null)
-  const follow = useRef(true)
-  useLayoutEffect(() => {
-    if (feed.current && follow.current) feed.current.scrollTop = feed.current.scrollHeight
-  }, [snippets.length])
   return <section className="analysis-stage">
     <div className="analysis-status">
       <h2 role="status" key={queued ? 'queue' : last?.message}>{queued ? 'Waiting in queue' : last?.message ?? 'Starting analysis…'}</h2>
       {!queued && rotating.length > 0 && <p key={rotating[tick % rotating.length]}>{rotating[tick % rotating.length]}</p>}
     </div>
     <section className="transcript"><h3>Live transcript</h3>
-      {snippets.length ? <ol ref={feed} role="log" aria-label="Live transcript" onScroll={e => {
-        const list = e.currentTarget
-        follow.current = list.scrollHeight - list.clientHeight - list.scrollTop < 3
-      }}>{snippets.slice(-6).map((e, i, recent) =>
+      {snippets.length ? <ol role="log" aria-label="Live transcript">{snippets.slice(-5).map((e, i, recent) =>
         <li key={snippets.length - recent.length + i} style={{ opacity: 1 - .09 * (recent.length - 1 - i) }}>{e.snippet}</li>)}</ol>
         : <p className="muted">Transcript lines will appear here as the video is analyzed.</p>}
     </section>
   </section>
 }
 
-export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choose: (indices: number[]) => void }) {
+type Preview = Moment & { url: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
+
+function Poster({ clip, jobId, midpoint, open, children, download }: {
+  clip: Preview; jobId: string; midpoint?: number; open: () => void; children?: ReactNode; download?: boolean
+}) {
+  const [missingPoster, setMissingPoster] = useState(false)
+  const [hover, setHover] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [measured, setMeasured] = useState<number>()
+  const duration = measured ?? clip.duration
+  const label = duration != null && Number.isFinite(duration) ? formatDuration(duration) : undefined
+  function stop() {
+    setHover(false)
+    setPlaying(false)
+  }
+  return <article className="clip-card">
+    <div className="poster" onPointerEnter={e => setHover(e.pointerType === 'mouse')} onPointerLeave={stop}>
+      <button className="play-poster" aria-label={`Play ${clip.hook}`} onClick={() => { stop(); open() }}>
+        {missingPoster && midpoint != null
+          ? <video muted playsInline preload="metadata" src={`/media/source/${jobId}#t=${midpoint}`} />
+          : <img loading="lazy" src={`/media/${jobId}/${clip.index}.poster.jpg`} alt="" onError={() => setMissingPoster(true)} />}
+        {(hover || download && !clip.duration && measured == null) && <video muted playsInline autoPlay={hover} preload="metadata"
+          style={{ opacity: playing ? 1 : 0 }} onPlaying={() => setPlaying(true)}
+          onLoadedMetadata={e => { if (download) setMeasured(e.currentTarget.duration) }}
+          src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`} />}
+      </button>
+      {label && <span className="duration">{label}</span>}
+      {download && <a className="poster-action" href={clip.url} download aria-label={`Download ${clip.hook}`}>↓</a>}
+      {children}
+    </div>
+    <div className="clip-info"><h3>{clip.hook}</h3><p>Score {clip.score}{label && ` · ${label}`}</p></div>
+  </article>
+}
+
+function Lightbox({ clips, index, select, close }: {
+  clips: Preview[]; index: number; select: (index: number) => void; close: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const clip = clips[index]
+  useLayoutEffect(() => {
+    const node = dialog.current!
+    node.showModal()
+    return () => node.close()
+  }, [])
+  const move = (step: number) => select(clips[(index + step + clips.length) % clips.length].index)
+  return <dialog ref={dialog} className="lightbox" aria-labelledby="preview-title" onCancel={close}
+    onClick={e => { if (e.target === dialog.current) close() }}
+    onKeyDown={e => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault()
+        move(e.key === 'ArrowLeft' ? -1 : 1)
+      }
+    }}>
+    <div className="lightbox-content"><div className="lightbox-actions">
+      <button aria-label="Previous clip" disabled={clips.length < 2} onClick={() => move(-1)}>←</button>
+      <button aria-label="Next clip" disabled={clips.length < 2} onClick={() => move(1)}>→</button>
+      <button onClick={close} autoFocus>Close</button></div>
+      <video key={clip.index} src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`}
+        controls autoPlay playsInline aria-label={clip.hook} />
+      <h3 id="preview-title">{clip.hook}</h3><p>{clip.reason}</p>
+      {clip.start != null && clip.end != null && <small>{formatDuration(clip.start)} – {formatDuration(clip.end)}</small>}
+      {!!clip.sparkline?.length && <svg width="112" height="22" viewBox="0 0 112 22" role="img"
+        aria-label={`Highlight intensity, peak ${Math.round(Math.max(...clip.sparkline) * 100)}%`}>
+        <polyline fill="none" stroke="currentColor" strokeWidth="2" points={clip.sparkline.map((value, i, points) =>
+          `${1 + 110 * i / Math.max(1, points.length - 1)},${20 - 18 * value}`).join(' ')} />
+      </svg>}
+    </div>
+  </dialog>
+}
+
+export function Picker({ job, busy, choose, children }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void }) {
   const available = job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
   const firstNew = job.new_from ?? 1
   const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
+  const previews = moments.map(c => ({ ...c, url: `/media/source/${job.id}` }))
   const recommended = Math.min(moments.length, job.suggested?.count ?? 1)
   const top = (n: number) => moments.slice(0, n).map(c => c.index)
   const [selected, setSelected] = useState(() => top(recommended))
   const [preview, setPreview] = useState<number | null>(null)
+  const current = previews.findIndex(c => c.index === preview)
   const presets: [string, number][] = [
     ['Top 1', 1], ['Top 3', 3], [`AI pick (${recommended})`, recommended], ['All', moments.length],
   ]
@@ -153,49 +242,41 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
       <h2>AI found {moments.length} {moments.length === 1 ? 'moment' : 'moments'} — recommends {recommended}</h2>
       <p>{job.suggested?.why}</p>
     </header>
-    <div className="quick-picks">{presets.map(([label, n]) => <button key={label} disabled={busy} onClick={() => setSelected(top(n))}>{label}</button>)}</div>
-    <div className="candidate-grid">{moments.map((c, i) => <article className="candidate" key={c.index} style={{ animationDelay: `${i * 40}ms` }}>
-      <label><input type="checkbox" checked={selected.includes(c.index)} disabled={busy} onChange={e =>
-        setSelected(e.target.checked ? [...selected, c.index] : selected.filter(i => i !== c.index))} />
-        <span className="candidate-text"><strong>{c.hook}</strong><small>{c.title}</small></span>
-        <span className="score">{c.score}/100</span></label>
-      <p>{c.reason}</p>
-      {c.sparkline && c.sparkline.length > 0 && <svg width="112" height="22" viewBox="0 0 112 22" role="img"
-        aria-label={`Highlight intensity over this clip, peak ${Math.round(Math.max(...c.sparkline) * 100)}%`}>
-        <title>Highlight intensity over time</title>
-        <polyline fill="none" stroke="currentColor" strokeWidth="2" points={c.sparkline.map((v, i, points) =>
-          `${1 + 110 * i / Math.max(1, points.length - 1)},${20 - 18 * v}`).join(' ')} />
-      </svg>}
-      <div className="moment-time"><span>{clock(c.start)}–{clock(c.end)} · {Math.round(c.duration)}s</span>
-        <button className="text-button" aria-expanded={preview === c.index} onClick={() =>
-          setPreview(preview === c.index ? null : c.index)}>{preview === c.index ? 'Close preview' : 'Preview ↗'}</button></div>
-      {preview === c.index && <video controls playsInline autoPlay preload="metadata" aria-label={`Preview ${c.title}`}
-        src={`/media/source/${job.id}#t=${c.start},${Math.min(c.end, c.start + 5)}`} />}
-    </article>)}</div>
+    <div className="section-heading"><div className="quick-picks">{presets.map(([label, n]) => <button key={label} disabled={busy} onClick={() => setSelected(top(n))}>{label}</button>)}</div>{children}</div>
+    <div className="candidate-grid">{previews.map(c => <Poster jobId={job.id} key={c.index} clip={c} midpoint={(c.start + c.end) / 2} open={() => setPreview(c.index)}>
+      <input className="poster-check" type="checkbox" aria-label={`Select ${c.hook}`} checked={selected.includes(c.index)} disabled={busy}
+        onChange={e => setSelected(e.target.checked ? [...selected, c.index] : selected.filter(i => i !== c.index))} />
+    </Poster>)}</div>
+    {current >= 0 && <Lightbox clips={previews} index={current}
+      select={setPreview} close={() => setPreview(null)} />}
     <div className="render-action"><button className="primary" disabled={busy || !selected.length}
       onClick={() => choose(selected)}>Render {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
-      <span>≈ {1.5 * selected.length} min</span></div>
+      <span>≈ {formatDuration(90 * selected.length)}</span></div>
   </section>
 }
 
-export function Results({ job }: { job: Detail }) {
+export function Results({ job, children }: { job: Detail; children?: ReactNode }) {
+  const [preview, setPreview] = useState<number | null>(null)
+  const clips = [...job.clips].sort((a, b) => a.index - b.index)
+  const current = clips.findIndex(c => c.index === preview)
   const rendering = job.status === 'rendering'
   const indices = [...new Set([...job.clips.map(c => c.index), ...(rendering ? job.selected ?? [] : [])])].sort((a, b) => a - b)
   return <section className="results">
-    <h2>Clips <span className="counter">{job.clips.length}{rendering && ` / ${indices.length}`}</span></h2>
+    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{rendering && ` / ${indices.length}`}</span></h2>{children}</div>
     {!indices.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
     <div className="clip-grid">{indices.map(index => {
       const clip = job.clips.find(c => c.index === index)
-      if (clip) return <article className="clip-card" key={index}>
-        <video src={clip.url} controls playsInline preload="metadata" aria-label={clip.title} />
-        <div className="clip-info"><span className="score">{clip.score}/100</span><h3>{clip.hook}</h3>
-          <p className="clip-title">{clip.title}</p><p>{clip.reason}</p><a href={clip.url} download>Download ↓</a></div></article>
+      const candidate = job.candidates.find(c => c.index === index)
+      if (clip) return <Poster jobId={job.id} key={index} clip={{ ...clip, duration: candidate?.duration }}
+        midpoint={candidate && (candidate.start + candidate.end) / 2}
+        open={() => setPreview(index)} download />
       const event = [...job.progress].reverse().find(e => e.clip === index)
       const pct = event?.clip_pct ?? 0
       return <article className="clip-card" key={index}>
         <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
           <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
-        <div className="clip-info"><h3>{job.candidates.find(c => c.index === index)?.hook}</h3></div></article>
+        <div className="clip-info"><h3>{candidate?.hook}</h3></div></article>
     })}</div>
+    {current >= 0 && <Lightbox clips={clips} index={current} select={setPreview} close={() => setPreview(null)} />}
   </section>
 }

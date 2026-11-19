@@ -7,7 +7,7 @@ type PushRegistration = { registration: ServiceWorkerRegistration; key: Uint8Arr
 async function prepare() {
   await navigator.serviceWorker.register('/sw.js')
   const registration = await navigator.serviceWorker.ready
-  const response = await fetch('/api/push/key')
+  const response = await fetch(window.location.origin + '/api/push/key')
   if (!response.ok) throw new Error('Push service unavailable.')
   const { key } = await response.json()
   return { registration, key: Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)) }
@@ -41,7 +41,7 @@ export function Notifications({ id, active }: { id: string; active: boolean }) {
       const sub = await setup.registration.pushManager.getSubscription() ?? await setup.registration.pushManager.subscribe({
         userVisibleOnly: true, applicationServerKey: setup.key,
       })
-      const response = await fetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const response = await fetch(window.location.origin + '/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ job_id: id, subscription: sub }) })
       if (!response.ok) throw new Error('Could not enable notifications. Try again.')
       setEnabled(true)
