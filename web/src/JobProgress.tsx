@@ -3,12 +3,13 @@ import { useState } from 'react'
 export type Status = 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled'
 export type Job = { id: string; name: string; created_at: string; status: Status; error: string | null }
 type Moment = { index: number; title: string; hook: string; score: number; reason: string }
-type Candidate = Moment & { start: number; end: number; duration: number }
+type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
   duration?: number; language?: string; mixed?: boolean; laugh_count?: number; snippet?: string; result?: unknown }
 export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
+  content?: string
   candidates: Candidate[]
   reserve_count?: number
   new_from?: number | null
@@ -113,6 +114,12 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
         <span className="candidate-text"><strong>{c.hook}</strong><small>{c.title}</small></span>
         <span className="score">{c.score}/100</span></label>
       <p>{c.reason}</p>
+      {c.sparkline && c.sparkline.length > 0 && <svg width="112" height="22" viewBox="0 0 112 22" role="img"
+        aria-label={`Highlight intensity over this clip, peak ${Math.round(Math.max(...c.sparkline) * 100)}%`}>
+        <title>Highlight intensity over time</title>
+        <polyline fill="none" stroke="currentColor" strokeWidth="2" points={c.sparkline.map((v, i, points) =>
+          `${1 + 110 * i / Math.max(1, points.length - 1)},${20 - 18 * v}`).join(' ')} />
+      </svg>}
       <div className="moment-time"><span>{clock(c.start)}–{clock(c.end)} · {Math.round(c.duration)}s</span>
         <button className="text-button" aria-expanded={preview === c.index} onClick={() =>
           setPreview(preview === c.index ? null : c.index)}>{preview === c.index ? 'Close preview' : 'Preview ↗'}</button></div>

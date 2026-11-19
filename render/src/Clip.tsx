@@ -46,7 +46,7 @@ type VisualProps = ClipProps & {
 };
 
 function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, hook,
-  cutFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
+  cutFrames = [], hypeFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
@@ -122,8 +122,10 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   }
   const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
     ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
+  const peakFrame = hypeFrames.filter(f => f <= frame).at(-1)
+  const impactAge = peakFrame === undefined ? Infinity : frame - peakFrame
   const game = segment && ['gameplay', 'stack', 'pip'].includes(layout)
-    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment)) : undefined;
+    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment), impactAge) : undefined;
   const faces = game?.faces ?? panels.flatMap(p => p.face ? [p.face] : []);
   const active = chunks.find(chunk => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
   const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
@@ -152,7 +154,7 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
     {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
     <Captions chunk={active} emoji={emojiWord} faces={faces} style={style} family={family}
-      preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale}
+      preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>
     {hook && time < hookEnd && <div style={{
       position: 'absolute', top: landscape ? '5%' : game?.divider ? '48%' : '18%', left: landscape ? '4%' : 0,
@@ -181,8 +183,8 @@ export function Clip(props: ClipProps) {
   const transitions = useMemo(() => [...new Set((segments ?? []).slice(1)
     .map(s => Math.ceil(s.start * fps - 1e-7)))], [segments, fps]);
   const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec, transitions,
-    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks),
-  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks]);
+    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks, props.hypeFrames),
+  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks, props.hypeFrames]);
   const visual = <Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions}/>;
   const loopStart = Math.max(0, durationInFrames - Math.round(.4 * fps));
   return <AbsoluteFill>

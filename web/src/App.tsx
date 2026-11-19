@@ -36,6 +36,10 @@ const counts = [['auto', 'Auto (choose after analysis)'], ['1', '1'], ['3', '3']
 const vibes = [['auto', 'Auto'], ['funny', 'Funny 😂'], ['emotional', 'Emotional 🥹'],
   ['motivational', 'Motivational 🔥'], ['philosophy', 'Philosophy 🧠'], ['controversial', 'Controversial 🌶️'],
   ['educational', 'Educational 📚'], ['storytelling', 'Story 📖']] as const
+const contentTypes = [['auto', 'Auto'], ['talk', 'Talk/Podcast'], ['gaming', 'Gaming 🎮']] as const
+const formats = [['vertical', 'Vertical 9:16'], ['landscape', 'Landscape 16:9'], ['square', 'Square 1:1']] as const
+const gamingVibes = [['auto', 'Auto'], ['action', 'Action'], ['funny', 'Funny 😂'], ['fail', 'Fail'],
+  ['clutch', 'Clutch'], ['rage', 'Rage'], ['wholesome', 'Wholesome'], ['drama', 'Drama']] as const
 const lengths = [['short', 'Short 15–30s'], ['medium', 'Medium 30–45s'], ['long', 'Long 45–90s']] as const
 const languages = [['auto', 'Auto'], ['roman', 'Hinglish'], ['english', 'English'], ['native', 'Native']] as const
 const styles = [['bold', 'Bold'], ['clean', 'Clean'], ['neon', 'Neon']] as const
@@ -63,6 +67,9 @@ async function read<T,>(url: string, init?: RequestInit): Promise<T> {
 
 function Studio({ onCreated }: { onCreated: (id: string) => void }) {
   const [file, setFile] = useState<File | null>(null)
+  const [content, setContent] = useState('auto')
+  const [format, setFormat] = useState('vertical')
+  const [chat, setChat] = useState<File | null>(null)
   const [url, setUrl] = useState('')
   const [instructions, setInstructions] = useState('')
   const [count, setCount] = useState('auto')
@@ -91,7 +98,8 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
     const data = new FormData()
     if (file) data.set('file', file)
     else data.set('url', url.trim())
-    for (const [key, value] of Object.entries({ clips: count, vibe, length, style, instructions,
+    if (chat) data.set('chat', chat)
+    for (const [key, value] of Object.entries({ content, format, clips: count, vibe, length, style, instructions,
       captions: language === 'auto' ? 'roman' : language })) data.set(key, value)
     enableSound()
     setBusy(true)
@@ -120,11 +128,20 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
     <label className="instruction-label" htmlFor="instructions">Tell the AI what you want <span>(optional)</span></label>
     <input id="instructions" className="instructions" placeholder={examples[example]} value={instructions} onChange={e => setInstructions(e.target.value)} />
     <div className="settings">
+      <Options label="Content" choices={contentTypes} initial="auto" value={content} onChange={next => {
+        setContent(next)
+        if (!(next === 'gaming' ? gamingVibes : vibes).some(([value]) => value === vibe)) setVibe('auto')
+      }} />
+      <Options label="Format" choices={formats} initial="" value={format} onChange={setFormat} />
       <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
-      <Options label="Vibe" choices={vibes} initial="auto" value={vibe} onChange={setVibe} />
+      <Options label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
       <Options label="Target length" choices={lengths} initial="medium" value={length} onChange={setLength} />
       <Options label="Caption style" choices={styles} initial="bold" value={style} onChange={setStyle} previews />
       <Options label="Captions language" choices={languages} initial="auto" value={language} onChange={setLanguage} />
+      <details><summary>Advanced</summary>
+        <label className="instruction-label" htmlFor="chat">Chat replay file <span>(optional)</span></label>
+        <input id="chat" type="file" accept=".json,.jsonl,.ndjson" onChange={e => setChat(e.target.files?.[0] ?? null)} />
+      </details>
     </div>
     {error && <p role="alert" className="notice">{error}</p>}
     <button className="primary" disabled={busy}>{busy ? 'Submitting video…' : 'Make clips →'}</button>
@@ -133,15 +150,15 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
 
 type MoreQuery = { vibes: string[]; instructions: string }
 
-function FindMore({ reserve, busy, search, reveal }: {
-  reserve: number; busy: boolean; search: (query: MoreQuery) => void; reveal: () => void
+function FindMore({ reserve, busy, search, reveal, gaming }: {
+  reserve: number; gaming: boolean; busy: boolean; search: (query: MoreQuery) => void; reveal: () => void
 }) {
   const [selected, setSelected] = useState<string[]>([])
   const [instructions, setInstructions] = useState('')
   return <section className="find-more">
     <h2>Find more clips</h2>
     <fieldset disabled={busy}><legend>Vibes</legend><div className="chips">
-      {vibes.filter(([v]) => v !== 'auto').map(([v, label]) =>
+      {(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto').map(([v, label]) =>
         <label key={v} className={`chip ${selected.includes(v) ? 'chosen' : ''}`}>
           <input type="checkbox" checked={selected.includes(v)} onChange={e =>
             setSelected(e.target.checked ? [...selected, v] : selected.filter(item => item !== v))} />{label}
@@ -205,7 +222,7 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
         <button className="text-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
       {error && <p role="alert">{error}</p>}
     </div>
-    {(job.status === 'done' || job.status === 'awaiting_choice') && <FindMore reserve={job.reserve_count ?? 0}
+    {(job.status === 'done' || job.status === 'awaiting_choice') && <FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
       busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} />}
     {job.status === 'awaiting_choice' && <Picker key={job.new_from ?? 0} job={job} busy={pending}
       choose={clips => advance('render', { clips })} />}

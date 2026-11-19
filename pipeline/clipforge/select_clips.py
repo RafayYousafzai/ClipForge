@@ -6,14 +6,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .edit import FPS
-from .moments import PAGE_SIZE, POOL_SIZE, SECTION_SCHEMA, VIBES, map_request, overlaps, scored_sections, sections
+from .moments import (GAMING_VIBES, PAGE_SIZE, POOL_SIZE, TALK_VIBES, map_request, overlaps,
+                      scored_sections, section_schema, sections)
 from .signals import Reaction
 from .transcribe import to_timed_lines
 
 SUGGESTION = {
     "type": "object", "required": ["count", "vibe", "why"],
     "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 10},
-                   "vibe": {"type": "string", "enum": list(VIBES[1:])},
+                   "vibe": {"type": "string", "enum": list(TALK_VIBES[1:])},
                    "why": {"type": "string"}},
 }
 
@@ -26,13 +27,13 @@ SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "start": {"type": "number", "description": "seconds, at the start of a sentence"},
-                    "end": {"type": "number", "description": "seconds, at the end of a sentence"},
+                    "start": {"type": "number", "description": "absolute source seconds at the beginning of the clip"},
+                    "end": {"type": "number", "description": "absolute source seconds at the end of the clip"},
                     "title": {"type": "string", "description": "short file-friendly title"},
                     "hook": {"type": "string", "description": "on-screen hook text, max 7 words, punchy"},
                     "emphasis": {
                         "type": "array", "items": {"type": "string"},
-                        "description": "5-12 single words from the clip worth visually emphasising",
+                        "description": "literal words from the clip worth visually emphasising",
                     },
                     "emoji_moments": {"type": "array", "maxItems": 4,
                                      "items": {"type": "object", "properties": {
@@ -115,35 +116,96 @@ def ask_claude(prompt: str, schema: dict, model: str, *, timeout: int = 900) -> 
     return data
 
 
-def build_moment_map(words: list[dict]) -> list[dict]:
-    bounds = sections(words)
-    schema = {"type": "object", "properties": {"moment_map": SECTION_SCHEMA}, "required": ["moment_map"]}
-    result = ask_claude(map_request(bounds) + "\n" + to_timed_lines(words), schema, "sonnet")
-    return scored_sections(bounds, result["moment_map"])
+GAMING_PROMPT = """Pick {count} standalone gaming highlights. Look for action payoffs, chaos, fails,
+clutch plays, funny reactions, rage, unexpected events and GTA roleplay drama.
+A mostly non-verbal clip can be excellent when hype is high. Use the timed evidence and chat
+to find the action. Start a few seconds before it builds, end right after the reaction.
+Suggested context windows are guides. Avoid overlapping clips.
+{length_guidance}
+Use absolute source seconds, a short title, a hook of at most seven words, a score (1–100)
+and a one-line reason. Give literal emphasis words and emoji beats only when present.
+Give absolute reaction_moments or an empty list. Recommend a count and gaming vibe.
+{language_guidance}
+{vibe_guidance}
+{preference}
+TIMED TRANSCRIPT AND SIGNALS:
+{transcript}
+"""
 
 
-def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float) -> str:
+def build_moment_map(words: list[dict], *, gaming: bool = False, duration: float | None = None,
+                     peaks: list[dict] | None = None) -> list[dict]:
+    bounds = sections(words, duration if gaming else None)
+    schema = {"type": "object", "properties": {"moment_map": section_schema(gaming)}, "required": ["moment_map"]}
+    mapped = []
+    batch_size = 17 if gaming else max(1, len(bounds))
+    for offset in range(0, len(bounds), batch_size):
+        batch = bounds[offset:offset + batch_size]
+        lo, hi = batch[0]["start"], batch[-1]["end"]
+        excerpt = [w for w in words if lo <= w["start"] < hi]
+        request = map_request(batch) + "\n" + marked_transcript(excerpt, [], lo, hi, peaks, 12000 if gaming else None)
+        result = ask_claude(request, schema, "sonnet")
+        mapped.extend(scored_sections(batch, result["moment_map"], gaming))
+    return mapped
+
+
+def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float,
+                      peaks: list[dict] | None = None, budget: int | None = None) -> str:
+    markers = []
+    for start, end in reactions[:60]:
+        if end > lo and start < hi:
+            markers.append((max(lo, start), f"(LIKELY AUDIENCE REACTION {min(hi, end) - max(lo, start):.1f}s)"))
+    local = sorted((p for p in peaks or [] if lo <= p["time"] < hi), key=lambda p: -p["score"])[:60]
+    for p in local:
+        marker = (f"(HYPE {p['score']:.2f}: {p['reason']}) "
+                  f"(context {max(lo, p['start']):.1f}–{min(hi, p['end']):.1f}s)")
+        if p["chatRate"]:
+            marker += f" (CHAT SPIKE {p['chatRate']:g} msg/s)"
+        markers.append((p["time"], marker))
     lines = []
     index = 0
-    # Detection ranks by strength. Insert the strongest markers in transcript order.
-    for start, end in sorted(reactions[:60]):
-        if end <= lo or start >= hi:
-            continue
-        start, end = max(lo, start), min(hi, end)
+    for t, _ in sorted(markers):
         first = index
-        while index < len(words) and words[index]["start"] < start:
+        while index < len(words) and words[index]["start"] < t:
             index += 1
-        if first < index:
-            lines.append(to_timed_lines(words[first:index]))
-        lines.append(f"[{start:.1f}] (LIKELY AUDIENCE REACTION {end - start:.1f}s)")
-    if index < len(words):
-        lines.append(to_timed_lines(words[index:]))
-    return "\n".join(lines)
+        lines.extend(to_timed_lines(words[first:index]).splitlines())
+    lines.extend(to_timed_lines(words[index:]).splitlines())
+    if budget and sum(len(line) + 1 for line in lines) > budget:
+        # Spread half the allowance across the timeline, the rest around peak contexts.
+        contexts = sorted((p["start"], p["end"]) for p in local)
+        nearby = []
+        for i, line in enumerate(lines):
+            t = float(line[1:line.index("]")])
+            if any(start <= t <= end for start, end in contexts):
+                nearby.append(i)
+        chosen: set[int] = set()
+        for indices, allowance in ((range(len(lines)), budget // 2 if nearby else budget),
+                                   (nearby, budget // 2)):
+            if not indices:
+                continue
+            stride = max(1, math.ceil(sum(len(lines[i]) + 1 for i in indices) / allowance))
+            for i in indices[::stride]:
+                cost = len(lines[i]) + 1
+                if cost <= allowance:
+                    chosen.add(i)
+                    allowance -= cost
+        lines = [lines[i] for i in sorted(chosen)]
+    timed = [(float(line[1:line.index("]")]), line) for line in lines]
+    timed.extend((t, f"[{t:.1f}] {message}") for t, message in markers)
+    return "\n".join(line for _, line in sorted(timed, key=lambda item: item[0]))
+
+
+def gaming_windows(duration: float) -> list[tuple[float, float]]:
+    # Align the overlap to the map's 90s sections. Bound the number of requests on very long VODs.
+    stride = max(1440, 90 * math.ceil(duration / (20 * 90)))
+    return [(lo, min(duration, lo + stride + 90)) for lo in range(0, math.ceil(duration), stride)
+            if lo == 0 or lo + 90 < duration]
 
 
 def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reaction],
                  model: str, cold_open: bool, min_len: int, max_len: int,
-                 on_progress: Callable[[int, int], None] | None = None) -> list[dict]:
+                 on_progress: Callable[[int, int], None] | None = None, *, gaming: bool = False,
+                 peaks: list[dict] | None = None) -> list[dict]:
     number = {"type": "number"}
     bounds = {"start": number, "end": number}
     properties = {**bounds, "keep": {"type": "boolean"}, "boundary_reason": {"type": "string", "minLength": 1}}
@@ -158,13 +220,15 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
     def review(pick: dict) -> dict | None:
         lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
         context = [w for w in words if lo <= w["start"] < hi]
+        guidance = ("Keep the action buildup, including non-verbal gameplay. End right after the reaction. "
+                    if gaming else "Start on the first line that hooks. Drop setup the viewer doesn't need. "
+                    "End right after the payoff, about 0.5–1.5s into any audience reaction. ")
         prompt = (f"Tighten this candidate ({pick['start']} to {pick['end']} seconds): {pick['title']}. "
-                  "Start on the first line that hooks. Drop setup the viewer doesn't need. "
-                  "End right after the payoff, about 0.5–1.5s into any audience reaction. "
+                  f"{guidance}"
                   f"{length_guidance(min_len, max_len)} Explain why the story starts and ends there in boundary_reason. "
                   "Return absolute source seconds for start and end, "
                   f"and keep=true only if the clip is genuinely great. {teaser_request}\n"
-                  + marked_transcript(context, reactions, lo, hi))
+                  + marked_transcript(context, reactions, lo, hi, peaks, 4000 if gaming else None))
         for attempt in range(2):
             try:
                 edit = ask_claude(prompt, schema, model, timeout=180)
@@ -204,10 +268,15 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                  model: str, instructions: str, *, hinglish: bool = False,
                  reactions: list[Reaction] | None = None, vibe: str = "auto",
                  suggested: dict | None = None, moment_map: list[dict] | None = None,
-                 excerpts: list[dict] | None = None) -> list[dict]:
-    end = max(w["end"] for w in words)
+                 excerpts: list[dict] | None = None, gaming: bool = False,
+                 peaks: list[dict] | None = None, duration: float | None = None) -> list[dict]:
+    end = duration or max((w["end"] for w in words), default=0)
     windows = [(words, 0, math.inf)]
-    if excerpts is None and end > 3600:
+    if gaming:
+        instructions = instructions[:2000]
+    if gaming and excerpts is None:
+        windows = [([w for w in words if lo <= w["start"] < hi], lo, hi) for lo, hi in gaming_windows(end)]
+    elif excerpts is None and end > 3600:
         overlap = max(90, hard_max(max_len) + 5)
         width = max(1200, 2 * overlap)
         windows = []
@@ -219,18 +288,26 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
             start += width - overlap
     picks = []
     recommendations = []
-    unmapped = sections(words) if moment_map is not None else []
+    unmapped = sections(words, end if gaming else None) if moment_map is not None else []
+    suggestion_schema = SUGGESTION
+    if gaming:
+        suggestion_schema = {**SUGGESTION, "properties": {**SUGGESTION["properties"],
+                             "vibe": {"type": "string", "enum": list(GAMING_VIBES[1:])}}}
     for window, lo, hi in windows:
-        if not window:
+        if not window and not gaming:
             continue
         if excerpts is None:
-            transcript = marked_transcript(window, reactions or [], lo, hi)
+            transcript = marked_transcript(window, reactions or [], lo, hi, peaks, 12000 if gaming else None)
         else:
+            eligible_peaks = [p for p in peaks or [] if any(s["start"] <= p["time"] < s["end"] for s in excerpts)]
+            excerpt_peaks = sorted(eligible_peaks, key=lambda p: -p["score"])[:60]
             transcript = "\n".join(
                 f"SECTION [{s['start']}–{s['end']}]\n" + marked_transcript(
-                    [w for w in window if s["start"] <= w["start"] < s["end"]], reactions or [], s["start"], s["end"])
+                    [w for w in window if s["start"] <= w["start"] < s["end"]], reactions or [], s["start"], s["end"],
+                    excerpt_peaks, 12000 // len(excerpts) if gaming else None)
                 for s in excerpts)
-        prompt = PROMPT.format(count=f"up to {n or POOL_SIZE} ranked candidates",
+        per_window = min(n or POOL_SIZE, 8) if gaming and len(windows) > 1 else n or POOL_SIZE
+        prompt = (GAMING_PROMPT if gaming else PROMPT).format(count=f"up to {per_window} ranked candidates",
                                length_guidance=length_guidance(min_len, max_len), transcript=transcript,
                                vibe_guidance=("Pick whatever moments are strongest." if vibe == "auto"
                                               else f"User wants {vibe} moments."),
@@ -238,24 +315,55 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                                                   if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
         bounds = [s for s in unmapped if lo <= s["start"] and s["end"] <= hi]
-        schema = SCHEMA
+        if gaming and not transcript.strip():
+            if moment_map is not None:
+                for b in bounds:
+                    moment_map.append({**b, "scores": dict.fromkeys(GAMING_VIBES[1:], 0),
+                                       "summary": "No detected activity"})
+                unmapped = [s for s in unmapped if s not in bounds]
+            continue
+        schema = {**SCHEMA, "properties": {**SCHEMA["properties"], "suggested": suggestion_schema}}
         if bounds:
-            schema = {**SCHEMA, "properties": {**SCHEMA["properties"], "moment_map": SECTION_SCHEMA},
+            schema = {**schema, "properties": {**schema["properties"], "moment_map": section_schema(gaming)},
                       "required": [*SCHEMA["required"], "moment_map"]}
             prompt += "\n" + map_request(bounds)
         if excerpts is not None:
             prompt += "\nEach clip must fit within a single supplied SECTION. Return [] if none fit."
         result = ask_claude(prompt, schema, model)
         if bounds and moment_map is not None:
-            moment_map.extend(scored_sections(bounds, result["moment_map"]))
+            moment_map.extend(scored_sections(bounds, result["moment_map"], gaming))
             unmapped = [s for s in unmapped if s not in bounds]
-        picks.extend(result["clips"])
+        candidates = result["clips"]
+        if gaming:
+            candidates = [p for p in candidates if lo <= p["start"] < p["end"] <= min(hi, end)]
+            candidates = sorted(candidates, key=lambda p: -p["score"])[:per_window]
+        picks.extend(candidates)
         if suggested is not None:
             recommendations.append(result["suggested"])
     if unmapped:
         raise ValueError("Incomplete moment map.")
+    if gaming and len(windows) > 1 and picks:
+        # The final editor sees only compact nominations across all windows.
+        rows = [[i, p["start"], p["end"], p["title"][:64], p["reason"][:100], p["score"]]
+                for i, p in enumerate(picks)]
+        schema = {"type": "object", "properties": {"ranked": {"type": "array", "maxItems": POOL_SIZE,
+                  "items": {"type": "integer", "minimum": 0, "maximum": len(rows) - 1}},
+                  "suggested": suggestion_schema}, "required": ["ranked", "suggested"]}
+        result = ask_claude("Rank the strongest distinct gaming highlights across the stream. "
+                            "Return candidate IDs in order and a recommendation. "
+                            f"Requested vibe: {vibe}. Preference: {instructions[:1000]}\n"
+                            + json.dumps(rows, ensure_ascii=False), schema, model)
+        ranked = []
+        for i in dict.fromkeys(result["ranked"]):
+            if type(i) is int and 0 <= i < len(picks) and not any(overlaps(picks[i], p) for p in ranked):
+                ranked.append({**picks[i], "rank": len(ranked)})
+        if suggested is not None:
+            suggested.update(result["suggested"])
+        return ranked
     if suggested is not None:
-        if len(recommendations) == 1:
+        if not recommendations:
+            suggested.update(count=0, vibe="auto", why="No highlight evidence in these sections.")
+        elif len(recommendations) == 1:
             suggested.update(recommendations[0])
         else:
             summary = [{"start": p["start"], "end": p["end"], "title": p["title"], "score": p["score"]}
@@ -263,7 +371,7 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
             prompt = ("Recommend one ideal count and vibe for this whole video. Account for "
                       "overlapping candidates from adjacent windows. Give a one-sentence reason.\n"
                       + json.dumps({"windows": recommendations, "candidates": summary}))
-            suggested.update(ask_claude(prompt, SUGGESTION, model))
+            suggested.update(ask_claude(prompt, suggestion_schema, model))
     return picks
 
 
@@ -290,12 +398,14 @@ def snap_to_words(clip: dict, words: list[dict], duration: float) -> dict:
 
 def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int | None,
                   reactions: list[Reaction] | None = None, *, max_len: int = 45, cap: int = PAGE_SIZE,
-                  excluded: list[dict] | None = None, within: list[dict] | None = None) -> list[dict]:
+                  excluded: list[dict] | None = None, within: list[dict] | None = None,
+                  gaming: bool = False) -> list[dict]:
     selected: list[dict] = []
-    for pick in sorted(picks, key=lambda c: -c["score"]):
+    for pick in sorted(picks, key=lambda c: (c.get("rank", 999), -c["score"])):
         if limit is None and selected and pick["score"] < 75:
-            break
-        clip = snap_to_words(pick, words, duration)
+            continue
+        clip = ({**pick, "start": max(0., pick["start"]), "end": min(duration, pick["end"])} if gaming
+                else snap_to_words(pick, words, duration))
         # Keep the editor's endpoint inside wordless applause, even across a long gap.
         target = pick["end"]
         if any(lo <= target <= hi for lo, hi in reactions or ()):

@@ -25,7 +25,7 @@ from pydantic import BaseModel, StrictInt
 
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path
-from .select_clips import VIBES
+from .moments import VIBES
 
 ROOT = Path(__file__).resolve().parents[2]
 LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
@@ -202,10 +202,13 @@ class JobQueue:
                 lo, hi = LENGTHS[options["length"]]
                 out = self.root / "output" / job_id
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
+                           "--content", options.get("content", "auto"), "--format", options.get("format", "vertical"),
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
                            "--style", options["style"], "--captions", options["captions"],
                            "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
+                if options.get("chat"):
+                    command.extend(["--chat", str(run / "chat.json")])
                 job.pop("queued_at", None)
                 rendering = bool(job.get("selected"))
                 more = job.get("more")
@@ -264,7 +267,7 @@ class JobQueue:
                     job.update(status=more["previous"] if more else "error", error=reason or f"ClipForge exited with code {code}.")
                 elif not rendering and last.get("stage") == "pick":
                     job.update(status="awaiting_choice", candidates=last["candidates"], suggested=last["suggested"])
-                    job.update(reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
+                    job.update(content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
                     if more and last.get("added") == 0:
                         job["status"] = more["previous"]
                     if not more and options["clips"] != "auto":
@@ -412,6 +415,9 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.post("/api/jobs", status_code=202)
     def submit(file: Annotated[UploadFile | None, File()] = None,
                url: Annotated[str, Form()] = "", clips: Annotated[str, Form(pattern=r"^(auto|[1-9]|10)$")] = "auto",
+               content: Annotated[Literal["auto", "talk", "gaming"], Form()] = "auto",
+               format: Annotated[Literal["vertical", "landscape", "square"], Form()] = "vertical",
+               chat: Annotated[UploadFile | None, File()] = None,
                vibe: Annotated[str, Form()] = "auto",
                length: Annotated[Literal["short", "medium", "long"], Form()] = "medium",
                style: Annotated[Literal["bold", "clean", "neon"], Form()] = "bold",
@@ -431,11 +437,16 @@ def create_app(root: Path = ROOT) -> FastAPI:
             if not valid:
                 raise HTTPException(422, "Enter a full HTTP or HTTPS video link.")
         job_id = uuid.uuid4().hex
-        options = {"clips": clips, "vibe": vibe, "length": length, "style": style,
+        options = {"content": content, "format": format, "chat": bool(chat), "clips": clips, "vibe": vibe, "length": length, "style": style,
                    "captions": captions, "instructions": instructions}
         source = name = url
         upload = root / "input/uploads" / job_id
+        run = root / "work/web-jobs" / job_id
         try:
+            if chat:
+                run.mkdir(parents=True)
+                with (run / "chat.json").open("xb") as output:
+                    shutil.copyfileobj(chat.file, output, length=1024 * 1024)
             if file:
                 name = Path((file.filename or "video").replace("\\", "/")).name
                 if name in ("", ".", ".."):
@@ -449,6 +460,8 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 source = str(target)
             app.state.queue.enqueue(job_id, name, source, options)
         except Exception:
+            if run.exists():
+                shutil.rmtree(run)
             if upload.exists():
                 shutil.rmtree(upload)
             raise

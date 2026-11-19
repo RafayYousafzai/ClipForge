@@ -4,13 +4,14 @@ const volume = {'bass-hit': .29, riser: .18, whoosh: .19, pop: .17, click: .055}
 type Cue = {frame: number; name: keyof typeof volume; volume: number};
 
 export function soundCues(fps: number, duration: number, hook: string, payoff: number | undefined,
-  transitions: number[], marked: Word[], chunks: Word[][]): Cue[] {
+  transitions: number[], marked: Word[], chunks: Word[][], hypeFrames: number[] = []): Cue[] {
   const cues: Cue[] = [];
   function add(frame: number, name: Cue['name']) {
     if (frame >= 0 && frame < duration && cues.every(c => Math.abs(c.frame - frame) >= 2 * fps)) {
       cues.push({frame, name, volume: volume[name]});
     }
   }
+  hypeFrames.forEach(frame => add(frame, 'bass-hit'));
   if (hook) add(0, 'bass-hit');
   add(Math.min(duration, Math.round((payoff ?? duration / fps - 3) * fps)) - fps, 'riser');
   transitions.forEach(frame => add(frame, 'whoosh'));

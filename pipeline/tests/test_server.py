@@ -82,6 +82,27 @@ class ServerTest(unittest.TestCase):
                                 "reason": "Strong finish", "start": i * 30, "end": i * 30 + 20, "duration": 20}
                                for i in range(1, n + 1)]}
 
+    def test_chat_upload_and_gaming_options_reach_cli(self) -> None:
+        response = self.client.post("/api/jobs", files={"chat": ("replay.json", b'{"comments":[]}')},
+                                    data={"url": "https://example.org/stream", "content": "gaming",
+                                          "format": "square", "vibe": "clutch"})
+        self.assertEqual(response.status_code, 202)
+        job_id = response.json()["id"]
+        self.await_status(job_id, "running")
+        proc = self.processes[0]
+        for flag, expected in [("--format", "square"), ("--content", "gaming"), ("--vibe", "clutch")]:
+            self.assertEqual(proc.command[proc.command.index(flag) + 1], expected)
+        chat = Path(proc.command[proc.command.index("--chat") + 1])
+        self.assertEqual(chat.read_bytes(), b'{"comments":[]}')
+        event = self.candidate_event(1)
+        event["content"] = "gaming"
+        event["candidates"][0]["sparkline"] = [0, .5, 1]
+        proc.progress.write_text(json.dumps(event) + "\n")
+        proc.finish()
+        detail = self.await_status(job_id, "awaiting_choice")
+        self.assertEqual(detail["content"], "gaming")
+        self.assertEqual(detail["candidates"][0]["sparkline"], [0, .5, 1])
+
     def test_choose_while_next_job_runs_and_serve_live_clips(self) -> None:
         payload = b"video" * 450_000
         response = self.client.post("/api/jobs", files={"file": ("../talk.mp4", payload, "video/mp4")},

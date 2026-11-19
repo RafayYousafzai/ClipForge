@@ -4,19 +4,23 @@ import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-VIBES = ("auto", "funny", "emotional", "motivational", "philosophy",
+TALK_VIBES = ("auto", "funny", "emotional", "motivational", "philosophy",
          "controversial", "educational", "storytelling")
+GAMING_VIBES = ("auto", "action", "funny", "fail", "clutch", "rage", "wholesome", "drama")
+VIBES = tuple(dict.fromkeys((*TALK_VIBES, *GAMING_VIBES)))
 PAGE_SIZE = 10
 POOL_SIZE = 25
 
-SECTION_SCHEMA = {
-    "type": "array", "items": {"type": "object", "required": ["start", "scores", "summary"],
-    "properties": {
-        "start": {"type": "number"}, "summary": {"type": "string"},
-        "scores": {"type": "object", "required": list(VIBES[1:]), "properties": {
-            vibe: {"type": "integer", "minimum": 0, "maximum": 100} for vibe in VIBES[1:]}},
-    }},
-}
+def section_schema(gaming: bool = False) -> dict:
+    vibes = GAMING_VIBES if gaming else TALK_VIBES
+    return {
+        "type": "array", "items": {"type": "object", "required": ["start", "scores", "summary"],
+        "properties": {
+            "start": {"type": "number"}, "summary": {"type": "string"},
+            "scores": {"type": "object", "required": list(vibes[1:]), "properties": {
+                vibe: {"type": "integer", "minimum": 0, "maximum": 100} for vibe in vibes[1:]}},
+        }},
+    }
 
 
 def save_json(path: Path, data: dict) -> None:
@@ -25,7 +29,9 @@ def save_json(path: Path, data: dict) -> None:
     Path(pending.name).replace(path)
 
 
-def sections(words: list[dict]) -> list[dict]:
+def sections(words: list[dict], duration: float | None = None) -> list[dict]:
+    if duration is not None:
+        return [{"start": start, "end": min(start + 90, duration)} for start in range(0, math.ceil(duration), 90)]
     duration = max(w["end"] for w in words)
     starts = sorted({90 * int(w["start"] // 90) for w in words})
     return [{"start": start, "end": min(start + 90, duration)} for start in starts]
@@ -37,14 +43,14 @@ def map_request(bounds: list[dict]) -> str:
             + json.dumps(bounds))
 
 
-def scored_sections(bounds: list[dict], rows: list[dict]) -> list[dict]:
+def scored_sections(bounds: list[dict], rows: list[dict], gaming: bool = False) -> list[dict]:
     indexed = {row["start"]: row for row in rows}
     if set(indexed) != {s["start"] for s in bounds} or len(rows) != len(bounds):
         raise ValueError("The moment map did not cover the requested sections.")
     result = []
     for section in bounds:
         row = indexed[section["start"]]
-        scores = {v: row["scores"][v] for v in VIBES[1:]}
+        scores = {v: row["scores"][v] for v in (GAMING_VIBES if gaming else TALK_VIBES)[1:]}
         if any(type(score) is not int or not 0 <= score <= 100 for score in scores.values()):
             raise ValueError("Invalid moment map score.")
         result.append({**section, "scores": scores, "summary": " ".join(row["summary"].split()[:12])})
@@ -61,7 +67,7 @@ def rank_sections(moment_map: list[dict], vibes: list[str], shown: list[dict]) -
 
     def score(section: dict) -> int:
         scores = section["scores"]
-        return sum(scores[v] for v in vibes) if vibes else max(scores.values())
+        return sum(scores.get(v, 0) for v in vibes) if vibes else max(scores.values())
 
     ranked = sorted(eligible, key=lambda s: (-score(s), s["start"]))
     return sorted(ranked[:budget], key=lambda s: s["start"])

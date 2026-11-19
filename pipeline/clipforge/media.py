@@ -30,7 +30,8 @@ def probe(path: Path) -> dict:
         w, h = h, w
     duration = video.get("duration") or data["format"]["duration"]
     title = data["format"].get("tags", {}).get("title", "")
-    return {"width": w, "height": h, "fps": fps, "duration": float(duration), "title": title}
+    return {"width": w, "height": h, "fps": fps, "duration": float(duration), "title": title,
+            "has_audio": any(s["codec_type"] == "audio" for s in data["streams"])}
 
 
 def extract_audio(src: Path, dst: Path) -> Path:
@@ -74,24 +75,31 @@ def cut(src: Path, start: float, end: float, dst: Path) -> Path:
     return dst
 
 
-def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path) -> None:
+def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path, slow_index: int | None = None) -> None:
     """Trim both streams on one 30fps clock. Seek once near the clip, even on long inputs."""
     from .edit import FPS
 
     origin = min(start for start, _ in spans)
     last = max(end for _, end in spans)
+    info = probe(src)
+    audio = "[0:a]" if info.get("has_audio", True) else "anullsrc=r=48000:cl=stereo,"
     filters = ["[0:v]fps=30[base]"]
     video_inputs = "".join(f"[vsrc{i}]" for i in range(len(spans)))
     audio_inputs = "".join(f"[asrc{i}]" for i in range(len(spans)))
     filters.extend([f"[base]split={len(spans)}{video_inputs}",
-                    f"[0:a]aresample=48000,asplit={len(spans)}{audio_inputs}"])
+                    f"{audio}aresample=48000,asplit={len(spans)}{audio_inputs}"])
     parts = []
     for i, (start, end) in enumerate(spans):
         a, b = start - origin, end - origin
-        filters.extend([f"[vsrc{i}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS[v{i}]",
-                        f"[asrc{i}]atrim=start_sample={a * 1600}:end_sample={b * 1600},asetpts=PTS-STARTPTS[a{i}]"])
+        video = f"[vsrc{i}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS"
+        audio_part = f"[asrc{i}]atrim=start_sample={a * 1600}:end_sample={b * 1600},asetpts=PTS-STARTPTS"
+        if i == slow_index:
+            frames = 2 * (b - a)
+            video += f",setpts=2*PTS,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame={frames}"
+            audio_part += f",atempo=0.5,apad,atrim=end_sample={frames * 1600}"
+        filters.extend([f"{video}[v{i}]", f"{audio_part}[a{i}]"])
         parts.append(f"[v{i}][a{i}]")
-    enhance = probe(src)["height"] < 1080
+    enhance = info["height"] < 1080
     output = "[joined]" if enhance else "[v]"
     filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=1{output}[a]")
     if enhance:

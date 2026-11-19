@@ -27,6 +27,7 @@ export type ClipProps = {
   words: Word[];
   hook: string;
   emphasis: string[];
+  hypeFrames?: number[];
   cutFrames?: number[];
   style?: 'bold' | 'clean' | 'neon';
   musicSrc?: string | null;

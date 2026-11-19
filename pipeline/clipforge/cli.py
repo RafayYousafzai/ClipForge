@@ -13,10 +13,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import facecam, media, moments, reframe, signals, transcribe
+from . import facecam, hype, media, moments, reframe, signals, transcribe
 from .captions import localize
-from .edit import FPS, edit_words, token
-from .select_clips import VIBES, build_moment_map, prepare_clips, review_clips, select_clips
+from .edit import FPS, edit_words, insert_replay, token
+from .moments import VIBES
+from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
@@ -91,6 +92,9 @@ def main() -> None:
     ap.add_argument("video", help="local video, HTTP(S) link, or cached job directory for --more/--show-more")
     ap.add_argument("--format", choices=["vertical", "landscape", "square"], default="vertical")
     ap.add_argument("--content", choices=["auto", "talk", "gaming"], default="auto")
+    ap.add_argument("--chat", type=Path, help="Twitch or YouTube chat replay JSON")
+    ap.add_argument("--replays", action=argparse.BooleanOptionalAction, default=True,
+                    help="insert a half-speed replay at the strongest gaming peak")
     ap.add_argument("--vibe", choices=VIBES, default="auto")
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
     ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
@@ -185,19 +189,22 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
             raise ValueError("The cached selection belongs to a different source video.")
         words = json.loads(words_path(work, cached).read_text())
     work.mkdir(parents=True, exist_ok=True)
-    content, reason = facecam.content_type(src, work, args.content)
+    requested = args.content
+    if args.only is not None and requested == "auto":
+        requested = cached.get("content", "auto")
+    content, reason = facecam.content_type(src, work, requested)
     log(f"Content: {content} ({reason})")
     if args.only is None:
         with (work / "selection.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            clips, words, language, mixed = analyze(args, progress, src, work, count)
+            clips, words, language, mixed = analyze(args, progress, src, work, count, content)
         indices = list(range(1, len(clips) + 1))
     if clips and not args.select_only:
         render(args, progress, src, job, work, clips, indices, words, language, mixed, content)
 
 
 def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
-            count: int | None) -> tuple[list[dict], list[dict], str, bool]:
+            count: int | None, content: str = "talk") -> tuple[list[dict], list[dict], str, bool]:
     info = media.probe(src)
     # 1. Transcribe (cached)
     progress.emit("transcribe", 10, "Preparing the transcript", duration=info["duration"])
@@ -210,31 +217,47 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
             media.extract_audio(src, pending_audio)
             pending_audio.replace(audio)
 
-    if args.lang:
-        if not re.fullmatch("[a-z]{2,3}", args.lang):
-            raise ValueError("--lang must be a lowercase Whisper language code")
-        language, mixed = args.lang, False
-    else:
-        detection = work / "language-decision.json"
-        if not detection.exists():
-            ensure_audio()
-        language, mixed = transcribe.resolve_language(audio, detection)
+    gaming = content == "gaming"
+    if args.lang and not re.fullmatch("[a-z]{2,3}", args.lang):
+        raise ValueError("--lang must be a lowercase Whisper language code")
+    language, mixed = args.lang or "en", False
+    detection = work / "language-decision.json"
+    try:
+        if not args.lang and info.get("has_audio", True):
+            if not detection.exists():
+                ensure_audio()
+            language, mixed = transcribe.resolve_language(audio, detection)
+    except Exception as exc:
+        if not gaming:
+            raise
+        log(f"Language detection unavailable ({exc}). Using {language}.")
+
     cache = work / language / "words.json"
     if not args.lang and not cache.exists() and (work / "words.json").exists():
         cache = work / "words.json"
     cache.parent.mkdir(exist_ok=True)
-    if not cache.exists():
-        ensure_audio()
-    log(f"  language: {language}")
     progress.emit("transcribe", 12, "Listening to the video", language=language, mixed=mixed)
 
     def sample(line: str) -> None:
         progress.emit("transcribe", 12, "Listening to the video", snippet=line)
 
-    words = transcribe.transcribe(audio, cache, language, sample if progress.path else None)
+    try:
+        if not cache.exists() and info.get("has_audio", True):
+            ensure_audio()
+        if not cache.exists() and not info.get("has_audio", True):
+            cache.write_text("[]")
+        words = transcribe.transcribe(audio, cache, language, sample if progress.path else None)
+    except Exception as exc:
+        if not gaming:
+            raise
+        log(f"Transcript unavailable ({exc}). Selecting from gameplay signals.")
+        words = []
+        # A later run can retry Whisper while this snapshot stays renderable.
+        cache = cache.with_name("unavailable-words.json")
+        cache.write_text("[]")
     log(f"  {len(words)} words")
 
-    if not words:
+    if not words and not gaming:
         audio.unlink(missing_ok=True)
         log("No speech detected. No clips to render.")
         progress.emit("done", 100, "No speech detected")
@@ -243,7 +266,14 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
     progress.emit("select", 30, "Selecting moments")
-    settings = [9, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
+    chat = args.chat
+    if chat is None and args.video.lower().startswith(("https://", "http://")):
+        chat = hype.fetch_chat(args.video, work)
+    key = hype.cache_key(cache, chat)
+    hype_file = cache.with_name(f"hype-v1-{key}.json")
+    map_key = f"{content}-{key}"
+    settings = [10, args.cold_open, language, mixed, count, args.min, args.max,
+                args.model, args.instructions, args.vibe, args.editor_model, content, key]
     # The source-level baseline can seed a new web job after another job has paged or searched.
     baseline = work / "initial_clips.json"
     cached = {}
@@ -255,27 +285,35 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         fallback = baseline if args.selection_file and baseline.is_file() else picks_file
         if not cached and fallback.is_file():
             cached = json.loads(fallback.read_text())
-    moment_map = read_map(work, cache, args.selection_file or picks_file)
+    moment_map = read_map(work, cache, args.selection_file or picks_file, map_key)
     target = args.selection_file or picks_file
     targets = {target}
     if isinstance(cached, dict) and cached.get("settings") == settings:
         selection = cached
     else:
-        ensure_audio()
-        reactions = signals.detect_reactions(audio, words)
+        try:
+            if info.get("has_audio", True):
+                ensure_audio()
+            reactions = signals.detect_reactions(audio, words) if audio.exists() else []
+        except Exception as exc:
+            log(f"Audience audio unavailable ({exc}).")
+            reactions = []
+        progress.emit("select", 31, "Measuring highlight signals")
+        data = hype.analyze(src, audio, words, info["duration"], chat, hype_file)
         laugh_count = len(reactions)
         message = "Finding standout moments" if reactions else "No live audience detected"
         log(message)
         progress.emit("select", 32, message, laugh_count=laugh_count)
-        audio.unlink()
+        audio.unlink(missing_ok=True)
         log(f"asking Claude ({args.model}) to select moments...")
         suggested = {}
         new_sections = [] if moment_map is None else None
         candidates = select_clips(words, moments.POOL_SIZE, args.min, args.max, args.model, args.instructions,
                                   hinglish=language == "hi" or mixed, reactions=reactions,
-                                  vibe=args.vibe, suggested=suggested, moment_map=new_sections)
+                                  vibe=args.vibe, suggested=suggested, moment_map=new_sections,
+                                  gaming=gaming, peaks=data["peaks"], duration=info["duration"])
         if new_sections is not None:
-            moment_map = store_map(work, cache, new_sections)
+            moment_map = store_map(work, cache, new_sections, map_key)
 
         def polishing(i: int, total: int) -> None:
             message = f"Polishing moment {i}/{total}"
@@ -284,16 +322,19 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
 
         # Overlapping windows on long sources may nominate the same moment twice.
         shortlist: list[dict] = []
-        for candidate in sorted(candidates, key=lambda c: -c["score"]):
+        for candidate in sorted(candidates, key=lambda c: (c.get("rank", 999), -c["score"])):
             if not any(moments.overlaps(candidate, other) for other in shortlist):
                 shortlist.append(candidate)
                 if len(shortlist) == moments.POOL_SIZE:
                     break
         reviewed = review_clips(shortlist, words, reactions, args.editor_model, args.cold_open,
-                                args.min, args.max, polishing)
+                                args.min, args.max, polishing, gaming=gaming, peaks=data["peaks"])
         pool = prepare_clips(reviewed, words, info["duration"], moments.POOL_SIZE if count else None,
-                             reactions, max_len=args.max, cap=moments.POOL_SIZE)
-        selection = {"settings": settings, "source_id": work.name, "words_file": str(cache.relative_to(work)),
+                             reactions, max_len=args.max, cap=moments.POOL_SIZE, gaming=gaming)
+        hype.annotate(pool, data)
+        selection = {"content": content, "duration": info["duration"], "map_key": map_key,
+                     "hype_file": str(hype_file.relative_to(work)), "settings": settings, "source_id": work.name,
+                     "words_file": str(cache.relative_to(work)),
                      "meta": {"suggested": suggested, "laugh_count": laugh_count, "reactions": reactions},
                      "clips": [], "reserve": pool}
         moments.reveal_page(selection)
@@ -320,26 +361,27 @@ def words_path(work: Path, selection: dict) -> Path:
     return localized if localized.is_file() else work / "words.json"
 
 
-def read_map(work: Path, cache: Path, target: Path) -> dict | None:
+def read_map(work: Path, cache: Path, target: Path, key: str | None = None) -> dict | None:
     for path in (target.with_name("moment_map.json"), cache.with_name("moment_map.json")):
         if path.is_file():
             data = json.loads(path.read_text())
-            if data.get("source_id") == work.name and data.get("words_file") == str(cache.relative_to(work)):
+            if (data.get("source_id") == work.name and data.get("words_file") == str(cache.relative_to(work))
+                    and data.get("key") == key):
                 return data
     return None
 
 
-def store_map(work: Path, cache: Path, sections: list[dict]) -> dict:
-    data = {"source_id": work.name, "words_file": str(cache.relative_to(work)), "sections": sections}
+def store_map(work: Path, cache: Path, sections: list[dict], key: str | None = None) -> dict:
+    data = {"key": key, "source_id": work.name, "words_file": str(cache.relative_to(work)), "sections": sections}
     moments.save_json(cache.with_name("moment_map.json"), data)
     return data
 
 
 def emit_picks(progress: Progress, selection: dict, message: str) -> None:
-    fields = ("index", "title", "hook", "score", "reason", "start", "end", "duration")
+    fields = ("index", "title", "hook", "score", "reason", "start", "end", "duration", "sparkline")
     clips = selection["clips"]
-    candidates = [{k: c[k] for k in fields} for c in clips]
-    progress.emit("pick", 40, message, candidates=candidates, suggested=selection["meta"]["suggested"],
+    candidates = [{k: c[k] for k in fields if k in c} for c in clips]
+    progress.emit("pick", 40, message, content=selection.get("content", "talk"), candidates=candidates, suggested=selection["meta"]["suggested"],
                   laugh_count=selection["meta"].get("laugh_count"), reserve_count=len(selection.get("reserve", [])),
                   new_from=selection.get("new_from"), added=selection.get("added"))
     log(message)
@@ -389,10 +431,17 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
               selection: dict, vibes: list[str]) -> int:
     cache = words_path(work, selection)
     words = json.loads(cache.read_text())
-    moment_map = read_map(work, cache, target)
+    gaming = selection.get("content") == "gaming"
+    duration = selection.get("duration") or max((w["end"] for w in words), default=0)
+    data = {}
+    if "hype_file" in selection:
+        data = hype.cached_analysis(work / selection["hype_file"], duration) or {}
+    peaks = data.get("peaks", [])
+    key = selection.get("map_key")
+    moment_map = read_map(work, cache, target, key)
     if moment_map is None:
         progress.emit("select", 30, "Indexing the cached transcript")
-        moment_map = store_map(work, cache, build_moment_map(words))
+        moment_map = store_map(work, cache, build_moment_map(words, gaming=gaming, duration=duration, peaks=peaks), key)
     if target.parent != cache.parent:
         moments.save_json(target.with_name("moment_map.json"), moment_map)
     shown = selection["clips"]
@@ -401,7 +450,7 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
         return 0
     progress.emit("select", 32, f"Searching {len(ranked)} transcript sections")
     excerpt = [w for w in words if any(s["start"] <= w["start"] and w["end"] <= s["end"] for s in ranked)]
-    if not excerpt:
+    if not excerpt and not (gaming and any(s["start"] <= p["time"] < s["end"] for s in ranked for p in peaks)):
         return 0
     _, cold_open, language, mixed, _, lo, hi = selection["settings"][:7]
     reactions = [(max(lo, s["start"]), min(hi, s["end"])) for lo, hi in selection["meta"].get("reactions", [])
@@ -409,14 +458,17 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
     suggested: dict = {}
     picks = select_clips(excerpt, moments.PAGE_SIZE, lo, hi, args.model, args.instructions,
                          hinglish=language == "hi" or mixed, vibe=", ".join(vibes) or "auto",
-                         reactions=reactions, suggested=suggested, excerpts=ranked)
+                         reactions=reactions, suggested=suggested, excerpts=ranked, gaming=gaming, duration=duration, peaks=peaks)
     excluded = shown + selection.get("reserve", [])
     picks = [p for p in picks if any(s["start"] <= p["start"] < p["end"] <= s["end"] for s in ranked)
              and not any(moments.overlaps(p, old) for old in excluded)]
     reviewed = review_clips(picks, excerpt, reactions, args.editor_model, cold_open, lo, hi,
-                            lambda i, n: progress.emit("select", 34 + 5 * i // n, f"Polishing moment {i}/{n}"))
-    additions = prepare_clips(reviewed, words, max(w["end"] for w in words), None, reactions,
-                              max_len=hi, excluded=excluded, within=ranked)
+                            lambda i, n: progress.emit("select", 34 + 5 * i // n, f"Polishing moment {i}/{n}"),
+                            gaming=gaming, peaks=peaks)
+    additions = prepare_clips(reviewed, words, duration, None, reactions,
+                              max_len=hi, excluded=excluded, within=ranked, gaming=gaming)
+    if data:
+        hype.annotate(additions, data)
     if additions:
         selection["new_from"] = len(shown) + 1
         moments.append_clips(selection, additions)
@@ -523,13 +575,32 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
 
             clip_step("cut", 0, "Cutting clip")
             cut_path = run_dir / f"{name}.mp4"
-            silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
+            silence = []
+            if not args.no_jumpcuts and (content != "gaming" or c.get("quietMotion")):
+                try:
+                    silence = media.detect_silence(src, c["start"], c["end"])
+                except (OSError, subprocess.SubprocessError) as exc:
+                    log(f"  Silence detection unavailable ({exc}). Keeping clip intact.")
+                if content == "gaming":
+                    silence = [(max(a, x), min(b, y)) for a, b in silence for x, y in c["quietMotion"]
+                               if x < b and a < y]
+                    # Protect even a purely chat-driven payoff inside a still, quiet shot.
+                    for peak in c.get("hypePeaks", []):
+                        t = peak["time"]
+                        silence = [(lo, hi) for a, b in silence for lo, hi in
+                                   ((a, min(b, t - 1)), (max(a, t + 1), b)) if lo < hi]
             spans, original = edit_words(words, c["start"], c["end"], silence,
-                                         english=language == "en" and not mixed, teaser=c.get("teaser"))
-            media.cut_edits(src, spans, cut_path)
+                                         english=content == "talk" and language == "en" and not mixed,
+                                         teaser=c.get("teaser"))
+            peaks = c.get("hypePeaks", []) if content == "gaming" else []
+            strongest = max(peaks, key=lambda p: p["score"], default=None)
+            slow_index = None
+            if args.replays and strongest and strongest["score"] >= .9:
+                spans, original, slow_index = insert_replay(spans, original, strongest["time"], bool(c.get("teaser")))
+            media.cut_edits(src, spans, cut_path, slow_index)
             cut_info = media.probe(cut_path)
 
-            clip_words = localize(original, args.captions, work)
+            clip_words = localize(original, args.captions, work) if original else []
             emphasis = {token(e) for e in c["emphasis"]}
             moments = list(c.get("emoji_moments", []))
             for source_word, label in zip(original, clip_words, strict=True):
@@ -544,9 +615,14 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             reaction_times = []
             cut_frames = []
             payoff_sec = None
+            hype_frames = []
             for span_index, (lo, hi) in enumerate(spans):
+                stretch = 2 if span_index == slow_index else 1
+                if stretch == 1 and (span_index or not c.get("teaser")):
+                    hype_frames.extend(total_frames + int(p["time"] * FPS - lo) for p in peaks
+                                       if lo <= p["time"] * FPS < hi)
                 # The teaser is replayed in the story after its opening preview.
-                if span_index and c.get("teaser"):
+                if span_index and stretch == 1 and c.get("teaser"):
                     payoff = c["teaser"]["start"] * FPS
                     if lo <= payoff < hi:
                         payoff_sec = (total_frames + payoff - lo) / FPS
@@ -554,10 +630,10 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                     cut_frames.append(total_frames)
                 for moment in c.get("reaction_moments", []):
                     if lo <= moment * FPS < hi:
-                        reaction_times.append((total_frames - lo) / FPS + moment)
-                total_frames += hi - lo
+                        reaction_times.append((total_frames + (moment * FPS - lo) * stretch) / FPS)
+                total_frames += (hi - lo) * stretch
             clip_step("track", 0.25, "Tracking faces for clip")
-            edit_id = hashlib.sha256(json.dumps(spans).encode()).hexdigest()[:20]
+            edit_id = hashlib.sha256(json.dumps([spans, slow_index]).encode()).hexdigest()[:20]
             framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
                                    content, args.format, work / f"facecam-v1-{edit_id}.json",
                                    work / "debug" if args.debug_frames else None)
@@ -567,6 +643,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 "srcHeight": cut_info["height"],
                 "durationSec": total_frames / FPS,
                 "cutFrames": cut_frames,
+                "hypeFrames": sorted(hype_frames),
                 "style": args.style,
                 "musicSrc": music_src,
                 **framing,
