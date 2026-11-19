@@ -293,6 +293,8 @@ def track(path: Path, words: list[dict], reactions: list[float], duration: float
                 point = {"t": i / HZ}
                 for identity, prefix in zip(shot, ("crop",) if len(shot) == 1 else ("top", "bottom")):
                     face = last_positions.get(identity) if identity is not None else None
+                    if face:
+                        point[prefix + "Height"] = round(face.height, 5)
                     for axis in ("x", "y"):
                         key = prefix + axis.upper()
                         target = getattr(face, axis) if face else .5

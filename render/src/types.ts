@@ -1,6 +1,6 @@
 export type Word = {text: string; start: number; end: number; marked?: boolean; emoji?: string};
 
-type Position = {cropX?: number; cropY?: number; topX?: number; topY?: number; bottomX?: number; bottomY?: number};
+type Position = {cropX?: number; cropY?: number; topX?: number; topY?: number; bottomX?: number; bottomY?: number; cropHeight?: number; topHeight?: number; bottomHeight?: number};
 export type Segment = Position & {
   start: number; end: number; layout: 'single' | 'wide' | 'split';
   positions?: (Position & {t: number})[];
@@ -13,6 +13,7 @@ export type ClipProps = {
   durationSec: number;
   segments?: Segment[];
   hookFrame?: number;
+  payoffSec?: number;
   crop?: {t: number; x: number}[];
   words: Word[];
   hook: string;

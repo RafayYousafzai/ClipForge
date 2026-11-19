@@ -1,9 +1,11 @@
 import {getInfo} from '@remotion/google-fonts/Montserrat';
 import {useMemo} from 'react';
 import {
-  AbsoluteFill, Audio, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
+  AbsoluteFill, Audio, Freeze, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
   spring, staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
+import {Captions, type Band} from './Captions';
+import {soundCues} from './sound';
 import type {ClipProps, Segment, Word} from './types';
 
 const {fontFamily} = getInfo();
@@ -33,18 +35,20 @@ function chunkWords(words: Word[]): Word[][] {
 
 const normalize = (text: string) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 
-const palettes = {
-  bold: {box: '#ffce32', ink: '#17130a', size: 82, shadow: '0 4px #25201a, 0 8px #100d0a, 0 12px 18px #000a'},
-  clean: {box: '#f9f7f1', ink: '#18202a', size: 72, shadow: '0 2px #26303a, 0 5px 10px #000b'},
-  neon: {box: '#5afae4', ink: '#071f2c', size: 80, shadow: '0 3px #412269, 0 6px #26103e, 0 0 18px #bc65ff'},
+const family = `${fontFamily}, "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`;
+const grain = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="n"><feTurbulence type="fractalNoise" baseFrequency=".82" numOctaves="2" stitchTiles="stitch"/></filter><rect width="100%" height="100%" filter="url(#n)"/></svg>')}")`;
+
+type VisualProps = ClipProps & {
+  chunks: Word[][];
+  transitions: number[];
+  keywords: Set<string>;
 };
 
-export const Clip = ({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, emphasis, hook, cutFrames = [], style = 'bold', musicSrc}: ClipProps) => {
+function Visuals({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, hook,
+  cutFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
-  const palette = palettes[style];
-  const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
   const beats = useMemo(() => {
     const events = [0];
     const marked = words.filter(w => w.marked ?? keywords.has(normalize(w.text)));
@@ -79,86 +83,68 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFr
   const layout = segment?.layout ?? (segments ? 'wide' : 'single');
   const legacyCenter = crop.length > 1
     ? interpolate(time, crop.map(k => k.t), crop.map(k => k.x), clamp) : crop[0]?.x ?? .5;
-  function position(key: 'cropX' | 'cropY' | 'topX' | 'topY' | 'bottomX' | 'bottomY', shot?: Segment) {
+  function position(key: 'cropX' | 'cropY' | 'topX' | 'topY' | 'bottomX' | 'bottomY' | 'cropHeight' | 'topHeight' | 'bottomHeight', shot?: Segment) {
+    const fallback = key.endsWith('Height') ? .23 : .5;
     const points = shot?.positions;
     if (points && points.length > 1) {
       const next = points.findIndex(p => p.t > time);
-      if (next < 0) return points[points.length - 1][key] ?? .5;
-      if (next === 0) return points[0][key] ?? .5;
+      if (next < 0) return points[points.length - 1][key] ?? fallback;
+      if (next === 0) return points[0][key] ?? fallback;
       const a = points[next - 1], b = points[next];
-      const from = a[key] ?? .5, to = b[key] ?? .5;
+      const from = a[key] ?? fallback, to = b[key] ?? fallback;
       return Math.abs(to - from) > .035 ? from : interpolate(time, [a.t, b.t], [from, to], clamp);
     }
-    return shot?.[key] ?? (key === 'cropX' ? legacyCenter : .5);
+    return points?.[0]?.[key] ?? shot?.[key] ?? (key === 'cropX' ? legacyCenter : fallback);
   }
   const src = staticFile(videoSrc);
   const trimBefore = frame === 0 ? hookFrame : 0;
-  function panel(panelHeight: number, y: number, centerX: number, centerY: number) {
+  function panel(prefix: 'crop' | 'top' | 'bottom', offset: number, panelHeight: number) {
     const scale = Math.max(width / srcWidth, panelHeight / srcHeight) * zoom;
     const w = srcWidth * scale, h = srcHeight * scale;
-    return <div style={{position: 'absolute', top: y, width, height: panelHeight, overflow: 'hidden'}}>
+    const cy = position(`${prefix}Y`, segment);
+    const left = Math.min(0, Math.max(width - w, width / 2 - w * position(`${prefix}X`, segment)));
+    const top = Math.min(0, Math.max(panelHeight - h, panelHeight / 2 - h * cy));
+    let face: Band | undefined;
+    if (segment?.[`${prefix}Y`] !== undefined || segment?.positions?.some(p => p[`${prefix}Y`] !== undefined)) {
+      const center = top + h * cy;
+      const half = h * position(`${prefix}Height`, segment) / 2 + 30;
+      face = [offset + Math.max(0, center - half), offset + Math.min(panelHeight, center + half)];
+    }
+    const view = <div key={prefix} style={{position: 'absolute', top: offset, width, height: panelHeight, overflow: 'hidden'}}>
       <OffthreadVideo src={src} muted trimBefore={trimBefore} style={{
-        position: 'absolute', width: w, height: h, maxWidth: 'none',
-        left: Math.min(0, Math.max(width - w, width / 2 - w * centerX)),
-        top: Math.min(0, Math.max(panelHeight - h, panelHeight / 2 - h * centerY)),
+        position: 'absolute', width: w, height: h, maxWidth: 'none', left, top,
       }}/>
     </div>;
+    return {view, face};
   }
-  const chunks = useMemo(() => chunkWords(words), [words]);
-  const active = chunks.find((chunk) => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
-  const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + 0.55).at(-1);
+  const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
+    ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
+  const faces = panels.flatMap(p => p.face ? [p.face] : []);
+  const active = chunks.find(chunk => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
+  const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
+  const switchIndex = transitions.filter(f => f <= frame).length - 1;
+  const switchAge = frame - transitions[switchIndex];
+  const strength = switchAge < 4 ? (4 - switchAge) / 4 : 0;
+  const blur = switchIndex % 2 === 0 ? strength : 0;
   const enter = (start: number) => spring({fps, frame: frame - start * fps, config: {damping: 15, stiffness: 280}});
   const hookEnd = Math.min(1.5, durationInFrames / fps);
   const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
-  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: `${fontFamily}, "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`, fontWeight: 900}}>
-    {videoSrc && <>
-      <Audio src={src}/>
+  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: family, fontWeight: 900}}>
+    {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${blur * 6}px)`,
+      transform: `scale(${1 + blur * .055})`}}>
       {layout === 'wide' && <>
         <OffthreadVideo muted src={src} style={{width, height, objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>
         <OffthreadVideo muted src={src} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
       </>}
-      {layout === 'single' && panel(height, 0, position('cropX', segment), position('cropY', segment))}
-      {layout === 'split' && <>
-        {panel(height / 2, 0, position('topX', segment), position('topY', segment))}
-        {panel(height / 2, height / 2, position('bottomX', segment), position('bottomY', segment))}
-        <div style={{position: 'absolute', top: height / 2 - 2, width, height: 4, background: 'white'}}/>
-      </>}
-    </>}
-    {beats.map(f => <Sequence key={f} from={f} durationInFrames={9}>
-      <Audio src={staticFile('sfx/whoosh.wav')} volume={f === 0 ? 0.35 : 0.22}/>
-    </Sequence>)}
-    {words.map((w, i) => w.emoji && <Sequence key={i} from={Math.round(w.start * fps)} durationInFrames={4}>
-      <Audio src={staticFile('sfx/pop.wav')} volume={0.25}/>
-    </Sequence>)}
-    {musicSrc && <Audio src={staticFile(musicSrc)} loop volume={() => {
-      const distance = words.reduce((gap, w) => Math.min(gap, Math.max(w.start - time, time - w.end, 0)), 1);
-      return interpolate(distance, [0, 0.3], [0.12, 0.21], clamp);
-    }}/>}
-    {emojiWord && <div style={{position: 'absolute', top: '55%', width: '100%', textAlign: 'center',
-      fontSize: 115, transform: `scale(${0.7 + 0.3 * enter(emojiWord.start)})`}}>{emojiWord.emoji}</div>}
-    {active && <div style={{
-      position: 'absolute', top: layout === 'split' ? '50%' : '68%', left: '4%', width: '92%', textAlign: 'center',
-      transform: `translateY(-50%) scale(${0.86 + 0.14 * enter(active[0].start)})`,
-      fontSize: palette.size * 1.15, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
-      WebkitTextStroke: '5px #171820', paintOrder: 'stroke', textShadow: palette.shadow,
-    }}>
-      {active.map((word, i) => {
-        const spoken = word.start <= time && time < word.end;
-        if (word.start > time) return null;
-        const marked = word.marked ?? keywords.has(normalize(word.text));
-        const progress = enter(word.start);
-        const age = frame - word.start * fps;
-        return <span key={i}>{i > 0 && ' '}<span style={{
-          display: 'inline-block', maxWidth: '100%', overflowWrap: 'anywhere',
-          background: spoken ? palette.box : undefined, color: spoken ? palette.ink : 'white',
-          padding: '0 0.09em', borderRadius: '0.17em', WebkitTextStroke: spoken ? '0' : undefined,
-          textShadow: spoken ? '0 2px 1px #0002' : palette.shadow,
-          transform: `translateX(${marked && age < 7 ? Math.sin(age * 2.1) * (7 - age) * 0.6 : 0}px)
-            scale(${marked ? 1.4 - 0.4 * progress : 0.72 + 0.28 * progress})`,
-        }}>{word.text}</span></span>;
-      })}
-    </div>}
+      {panels.map(p => p.view)}
+      {layout === 'split' && <div style={{position: 'absolute', top: height / 2 - 2, width, height: 4, background: 'white'}}/>}
+    </AbsoluteFill>}
+    <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
+    <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
+    {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
+    <Captions chunk={active} emoji={emojiWord} faces={faces} style={style} family={family}
+      isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>
     {hook && time < hookEnd && <div style={{
       position: 'absolute', top: '18%', width: '100%', textAlign: 'center', perspective: 1200,
       transform: 'translateY(-50%)',
@@ -170,7 +156,38 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFr
         transform: `rotateX(${-12 * (1 - enter(0))}deg) scale(${1.15 - 0.15 * enter(0)})`,
       }}>{hook}</div>
     </div>}
-    <div style={{position: 'absolute', bottom: 0, left: 0, height: 8, background: 'white',
+    <div style={{position: 'absolute', bottom: 0, left: 0, height: 8, background: 'linear-gradient(90deg, #ffce32, #ff825d, #ff68a7)',
       opacity: 0.85, width: `${100 * (frame + 1) / durationInFrames}%`}}/>
   </AbsoluteFill>;
-};
+}
+
+export function Clip(props: ClipProps) {
+  const {words, segments, musicSrc, emphasis} = props;
+  const {fps, durationInFrames} = useVideoConfig();
+  const frame = useCurrentFrame();
+  const chunks = useMemo(() => chunkWords(words), [words]);
+  const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
+  // Each pipeline segment begins a new layout or tracked subject, even for single-to-single cuts.
+  const transitions = useMemo(() => [...new Set((segments ?? []).slice(1)
+    .map(s => Math.ceil(s.start * fps - 1e-7)))], [segments, fps]);
+  const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec, transitions,
+    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks),
+  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks]);
+  const visual = <Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions}/>;
+  const loopStart = Math.max(0, durationInFrames - Math.round(.4 * fps));
+  return <AbsoluteFill>
+    {visual}
+    {durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
+      opacity: interpolate(frame, [loopStart, durationInFrames - 1], [0, 1], clamp),
+    }}><Freeze frame={0}>{visual}</Freeze></AbsoluteFill>}
+    {props.videoSrc && <Audio src={staticFile(props.videoSrc)}/>}
+    {cues.map(cue => <Sequence key={cue.frame} from={cue.frame} durationInFrames={fps}>
+      <Audio src={staticFile(`sfx/${cue.name}.wav`)} volume={cue.volume}/>
+    </Sequence>)}
+    {musicSrc && <Audio src={staticFile(musicSrc)} loop volume={() => {
+      const time = frame / fps;
+      const distance = words.reduce((gap, w) => Math.min(gap, Math.max(w.start - time, time - w.end, 0)), 1);
+      return interpolate(distance, [0, .3], [.12, .21], clamp);
+    }}/>}
+  </AbsoluteFill>;
+}

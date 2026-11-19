@@ -164,7 +164,13 @@ def main() -> None:
             total_frames = 0
             reaction_times = []
             cut_frames = []
-            for lo, hi in spans:
+            payoff_sec = None
+            for span_index, (lo, hi) in enumerate(spans):
+                # The teaser is replayed in the story after its opening preview.
+                if span_index and c.get("teaser"):
+                    payoff = c["teaser"]["start"] * FPS
+                    if lo <= payoff < hi:
+                        payoff_sec = (total_frames + payoff - lo) / FPS
                 if total_frames:
                     cut_frames.append(total_frames)
                 for moment in c.get("reaction_moments", []):
@@ -182,6 +188,7 @@ def main() -> None:
                 "style": args.style,
                 "musicSrc": music_src,
                 **framing,
+                **({"payoffSec": payoff_sec} if payoff_sec is not None else {}),
                 "words": clip_words,
                 "hook": c["hook"],
                 "emphasis": [e.lower() for e in c["emphasis"]],
