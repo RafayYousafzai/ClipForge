@@ -1,0 +1,8 @@
+{
+  "name": "ClipForge", "short_name": "ClipForge", "start_url": "/", "display": "standalone",
+  "theme_color": "#101010", "background_color": "#101010",
+  "icons": [
+    {"src": "/icon-192.png", "type": "image/png", "sizes": "192x192"},
+    {"src": "/icon-512.png", "type": "image/png", "sizes": "512x512"}
+  ]
+}

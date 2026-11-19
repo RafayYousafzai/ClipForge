@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
+from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path
 from .select_clips import VIBES
 
@@ -50,6 +52,8 @@ class JobQueue:
         self.jobs: dict[str, dict] = {}
         self.active: subprocess.Popen | None = None
         self.stopping = False
+        self.keys = vapid_keys(root / "work/vapid.json")
+        self.push_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipforge-push")
         self.worker = threading.Thread(target=self.work, name="clipforge-worker")
 
     def save(self) -> None:
@@ -85,6 +89,38 @@ class JobQueue:
             self.stop_process()
             self.changed.notify_all()
         self.worker.join()
+        self.push_worker.shutdown()
+
+    def send(self, job_id: str, subscription: dict, title: str) -> None:
+        if deliver(subscription, self.keys["private"], job_id, title):
+            return
+        endpoint = subscription["endpoint"]
+        with self.changed:
+            for job in self.jobs.values():
+                subscriptions = job.get("subscriptions", {})
+                if subscriptions.get(endpoint) == subscription:
+                    del subscriptions[endpoint]
+            self.save()
+
+    def finish(self, job: dict) -> None:
+        self.save()
+        status = "error" if job.get("error") and not self.stopping else job["status"]
+        if status in TITLES:
+            for subscription in job.get("subscriptions", {}).values():
+                self.push_worker.submit(self.send, job["id"], subscription, TITLES[status])
+
+    def subscribe(self, request: SubscribeRequest) -> None:
+        subscription = request.subscription.model_dump(mode="json")
+        with self.changed:
+            job = self.get(request.job_id)
+            subscriptions = job.setdefault("subscriptions", {})
+            if subscriptions.get(subscription["endpoint"]) == subscription:
+                return
+            subscriptions[subscription["endpoint"]] = subscription
+            self.save()
+            status = "error" if job.get("error") else job["status"]
+            if status in TITLES:
+                self.push_worker.submit(self.send, job["id"], subscription, TITLES[status])
 
     def enqueue(self, job_id: str, name: str, source: str, options: dict) -> None:
         with self.changed:
@@ -181,7 +217,7 @@ class JobQueue:
                     pending = [i for i in job["selected"] if i not in completed]
                     if not pending:
                         job.update(status="done", error=None)
-                        self.save()
+                        self.finish(job)
                         continue
                     command.extend(["--only", ",".join(map(str, pending))])
                     job["attempt"] = job.get("attempt", 0) + 1
@@ -211,7 +247,7 @@ class JobQueue:
                 except OSError as exc:
                     job.update(status=more["previous"] if more else "error", error=str(exc))
                     job.pop("more", None)
-                    self.save()
+                    self.finish(job)
                     continue
 
             code = proc.wait()
@@ -241,7 +277,7 @@ class JobQueue:
                                error="ClipForge exited without a final progress record.")
                 if not self.stopping:
                     job.pop("more", None)
-                self.save()
+                self.finish(job)
 
     @staticmethod
     def read_events(path: Path) -> list[dict]:
@@ -282,7 +318,7 @@ class JobQueue:
 
     @staticmethod
     def summary(job: dict) -> dict:
-        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more")}
+        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions")}
 
     def detail(self, job_id: str) -> dict:
         with self.changed:
@@ -417,6 +453,19 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 shutil.rmtree(upload)
             raise
         return {"id": job_id}
+
+    @app.get("/api/push/key")
+    def push_key() -> dict:
+        return {"key": app.state.queue.keys["public"]}
+
+    @app.post("/api/push/subscribe")
+    def subscribe(request: SubscribeRequest) -> dict:
+        app.state.queue.subscribe(request)
+        return {"subscribed": True}
+
+    @app.get("/job/{job_id}")
+    def job_page(job_id: str) -> FileResponse:
+        return FileResponse(root / "web/dist/index.html")
 
     @app.get("/api/jobs")
     def history() -> list[dict]:

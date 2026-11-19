@@ -1,8 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
+import { Notifications } from './Notifications'
 import { Picker, Results, Timeline } from './JobProgress'
 import type { Detail, Job, Status } from './JobProgress'
+
+let audio: AudioContext | undefined
+function enableSound() {
+  if (!window.AudioContext) return
+  audio ??= new AudioContext()
+  void audio.resume().catch(() => {})
+}
+
+function ding() {
+  if (audio?.state !== 'running') return
+  const note = audio.createOscillator()
+  const volume = audio.createGain()
+  const now = audio.currentTime
+  note.frequency.value = 660
+  volume.gain.setValueAtTime(0.001, now)
+  volume.gain.exponentialRampToValueAtTime(0.08, now + 0.02)
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.45)
+  note.connect(volume).connect(audio.destination)
+  note.start(now)
+  note.stop(now + 0.46)
+}
 
 const statusLabel: Record<Status, string> = {
   queued: 'Queued', running: 'Analyzing', awaiting_choice: 'Choose your clips', rendering: 'Rendering',
@@ -71,6 +93,7 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
     else data.set('url', url.trim())
     for (const [key, value] of Object.entries({ clips: count, vibe, length, style, instructions,
       captions: language === 'auto' ? 'roman' : language })) data.set(key, value)
+    enableSound()
     setBusy(true)
     setError('')
     try {
@@ -140,6 +163,15 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'cancel' | 'remove' | null>(null)
   const live = ['queued', 'running', 'rendering'].includes(job.status)
+  const previous = useRef(job.status)
+  const pct = job.progress[job.progress.length - 1]?.pct ?? 0
+  useEffect(() => {
+    const title = document.title
+    document.title = job.status === 'done' ? '✅ Clips ready' : live ? `(${pct}%) ${statusLabel[job.status]}…` : statusLabel[job.status]
+    if (job.status === 'done' && previous.current !== 'done') ding()
+    previous.current = job.status
+    return () => { document.title = title }
+  }, [job.status, live, pct])
   async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[] }) {
     setPending(true)
     setError('')
@@ -162,6 +194,7 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
   return <section className="job-view">
     <button className="text-button" onClick={newJob}>← New job</button>
     <h1>{statusLabel[job.status]}<em>.</em></h1><p className="job-name">{job.name}</p>
+    <Notifications id={job.id} active={live || job.status === 'awaiting_choice'} />
     <div className="progress-panel">
       <Timeline job={job} />
       {job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
@@ -182,21 +215,29 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
   </section>
 }
 
-function selectedId() { return location.hash.match(/^#job\/([a-zA-Z0-9-]+)$/)?.[1] ?? '' }
+function selectedId() { return location.pathname.match(/^\/job\/([a-zA-Z0-9-]+)\/?$/)?.[1] ?? location.hash.match(/^#job\/([a-zA-Z0-9-]+)$/)?.[1] ?? '' }
 
 export default function App() {
   const [id, setId] = useState(selectedId)
+  const sessionJobs = useRef(new Set<string>())
   const [jobs, setJobs] = useState<Job[]>([])
   const [job, setJob] = useState<Detail | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const refresh = useCallback(() => setRevision(r => r + 1), [])
-  const navigate = (next: string) => { location.hash = next ? `job/${next}` : ''; window.scrollTo(0, 0) }
+  const navigate = (next: string) => { window.history.pushState(null, '', next ? `/job/${next}` : '/'); setId(next); window.scrollTo(0, 0) }
   useEffect(() => {
     const changed = () => setId(selectedId())
-    window.addEventListener('hashchange', changed)
-    return () => window.removeEventListener('hashchange', changed)
+    if (location.hash.startsWith('#job/') && selectedId()) window.history.replaceState(null, '', '/job/' + selectedId())
+    window.addEventListener('pointerdown', enableSound, { once: true })
+    window.addEventListener('keydown', enableSound, { once: true })
+    window.addEventListener('popstate', changed)
+    return () => {
+      window.removeEventListener('popstate', changed)
+      window.removeEventListener('pointerdown', enableSound)
+      window.removeEventListener('keydown', enableSound)
+    }
   }, [])
   useEffect(() => {
     const controller = new AbortController()
@@ -206,7 +247,11 @@ export default function App() {
         const init = { signal: controller.signal }
         const history = await read<Job[]>('/api/jobs', init)
         if (controller.signal.aborted) return
-        setJobs(history)
+        setJobs(history.filter(item => {
+          if (sessionJobs.current.has(item.id)) return true
+          try { return localStorage.getItem('clipforge:job:' + item.id) === '1' }
+          catch { return false }
+        }))
         setLoaded(true)
         const exists = history.some(item => item.id === id)
         const detail = exists ? await read<Detail>(`/api/jobs/${id}`, init) : null
@@ -225,18 +270,25 @@ export default function App() {
   }, [id, revision])
 
   return <><header className="topbar"><div className="top-inner">
-    <a className="brand" href="#" aria-label="ClipForge home"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ClipForge</a>
+    <a className="brand" href="/" aria-label="ClipForge home"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ClipForge</a>
     <span className="local"><i /> Local workspace</span>
   </div></header>
     <main className="workspace"><div className="editor">
       {error && <p role="alert" className="notice">{error} <button onClick={refresh}>Retry</button>{id && <button onClick={() => navigate('')}>New job</button>}</p>}
-      {!id ? <Studio onCreated={navigate} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} newJob={() => navigate('')} />
+      {!id ? <Studio onCreated={created => {
+        sessionJobs.current.add(created)
+        try { localStorage.setItem('clipforge:job:' + created, '1') }
+        catch { /* The direct link still works with storage disabled. */ }
+        navigate(created)
+      }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} newJob={() => navigate('')} />
         : <p aria-live="polite">{error ? 'Job unavailable.' : 'Loading job…'}</p>}
     </div><aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :
-        <ul>{jobs.map(j => <li key={j.id}><a href={`#job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={() => window.scrollTo(0, 0)}>
+        <ul>{jobs.map(j => <li key={j.id}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
+          if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(j.id) }
+        }}>
           <strong>{j.name}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}</span>
         </a></li>)}</ul>}
     </aside></main></>

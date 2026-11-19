@@ -8,6 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from pywebpush import WebPushException
+from requests import Response
+
+from clipforge.push import vapid_keys
 
 from clipforge.server import create_app
 
@@ -252,6 +256,59 @@ class ServerTest(unittest.TestCase):
             render = self.processes[2]
             self.assertEqual(render.command[render.command.index("--only") + 1], "3")
             render.finish()
+
+    def test_job_notifications(self) -> None:
+        deliveries: list[tuple[str, str]] = []
+        sent = threading.Event()
+
+        def receive(**kwargs: object) -> None:
+            payload = json.loads(kwargs["data"])
+            deliveries.append((payload["job_id"], payload["title"]))
+            sent.set()
+
+        self.enterContext(patch("clipforge.push.webpush", side_effect=receive))
+        key = self.client.get("/api/push/key").json()["key"]
+        self.assertEqual(key, vapid_keys(self.root / "work/vapid.json")["public"])
+        job = self.submit()
+        self.assertEqual(self.client.get(f"/job/{job}").text, "ClipForge Studio")
+        self.await_status(job, "running")
+        sub = {"endpoint": "https://fcm.googleapis.com/fcm/send/test",
+               "keys": {"p256dh": "public", "auth": "secret"}}
+        for job_id, status in [("missing", 404), (job, 200), (job, 200)]:
+            response = self.client.post("/api/push/subscribe", json={"job_id": job_id, "subscription": sub})
+            self.assertEqual(response.status_code, status)
+        self.assertNotIn(sub["endpoint"], self.client.get("/api/jobs").text)
+        self.processes[0].progress.write_text(json.dumps(self.candidate_event()) + "\n")
+        self.processes[0].finish()
+        self.assertTrue(sent.wait(2))
+        sent.clear()
+        self.client.post(f"/api/jobs/{job}/render", json={"clips": [1]})
+        self.await_process_count(2)
+        self.processes[1].progress.write_text('{"stage":"done","pct":100}\n')
+        self.processes[1].finish()
+        self.assertTrue(sent.wait(2))
+        self.assertEqual(deliveries, [(job, "Your moments are ready to pick"), (job, "Your clips are ready 🎬")])
+
+    def test_failed_job_prunes_expired_push_subscriptions(self) -> None:
+        for status in (404, 410):
+            with self.subTest(status=status):
+                response = Response()
+                response.status_code = status
+                with patch("clipforge.push.webpush", side_effect=WebPushException("expired", response=response)) as push:
+                    job = self.submit()
+                    self.await_status(job, "running")
+                    sub = {"endpoint": "https://web.push.apple.com/test", "keys": {"auth": "a", "p256dh": "b"}}
+                    self.client.post("/api/push/subscribe", json={"job_id": job, "subscription": sub}).raise_for_status()
+                    self.processes[-1].finish(1)
+                    self.await_status(job, "error")
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        saved = json.loads((self.root / "work/jobs.json").read_text())[-1]
+                        if not saved["subscriptions"]:
+                            break
+                        time.sleep(.01)
+                    self.assertEqual(saved["subscriptions"], {})
+                    self.assertIn("couldn't finish", json.loads(push.call_args.kwargs["data"])["title"])
 
     def test_invalid_submissions(self) -> None:
         api = "/api/jobs"
