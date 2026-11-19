@@ -417,7 +417,7 @@ class ServerTest(unittest.TestCase):
         self.processes[1].progress.write_text('{"stage":"done","pct":100}\n')
         self.processes[1].finish()
         self.assertTrue(sent.wait(2))
-        self.assertEqual(deliveries, [(job, "Your moments are ready to pick"), (job, "Your clips are ready 🎬")])
+        self.assertEqual(deliveries, [(job, "Your moments are ready to pick"), (job, "Your clips are ready 🎬 — download within 1 hour.")])
 
     def test_failed_job_prunes_expired_push_subscriptions(self) -> None:
         for status in (404, 410):

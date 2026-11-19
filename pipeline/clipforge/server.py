@@ -2,6 +2,7 @@
 import asyncio
 import fcntl
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -11,23 +12,25 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+import zipfile
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, Json, StrictInt
 
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path, write_poster
 from .moments import VIBES
-from .ops import workspace_lock
+from .ops import file_id, remove_job_files, slug, workspace_lock
 
 ROOT = Path(__file__).resolve().parents[2]
 LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
@@ -73,6 +76,46 @@ class MoreRequest(BaseModel):
     instructions: str = ""
 
 
+def source_path(root: Path, job: dict) -> Path:
+    source = job["source"]
+    if source.lower().startswith(("http://", "https://")):
+        return download_path(root / "input", source)
+    return Path(source)
+
+
+def cache_name(root: Path, job: dict) -> str | None:
+    selection = root / "work/web-jobs" / job["id"] / "clips.json"
+    if selection.is_file():
+        key = json.loads(selection.read_text()).get("source_id")
+        if key:
+            return key
+    path = source_path(root, job)
+    return f"{slug(path.stem)}-{file_id(path)}" if path.is_file() else None
+
+
+class ZipBuffer(bytearray):
+    """Unseekable output so zipfile writes a stream with data descriptors."""
+    def write(self, data: bytes) -> int:
+        self.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+def zip_chunks(files: dict[str, BinaryIO], handles: ExitStack) -> Iterator[bytes]:
+    buffer = ZipBuffer()
+    with handles:
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, source in files.items():
+                with archive.open(name, "w", force_zip64=True) as entry:
+                    while chunk := source.read(1024 * 1024):
+                        entry.write(chunk)
+                        yield bytes(buffer)
+                        buffer.clear()
+        yield bytes(buffer)
+
+
 class JobQueue:
     def __init__(self, root: Path, lock_fd: int) -> None:
         self.root = root
@@ -88,6 +131,9 @@ class JobQueue:
         self.stopping = False
         self.keys = vapid_keys(root / "work/vapid.json")
         self.push_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipforge-push")
+        self.clip_ttl = int(os.environ.get("CLIPFORGE_CLIP_TTL", "3600"))
+        self.stop_sweeping = threading.Event()
+        self.sweeper = threading.Thread(target=self.sweep_loop, name="clipforge-expiry")
         self.worker = threading.Thread(target=self.work, name="clipforge-worker")
 
     def save(self) -> None:
@@ -99,6 +145,10 @@ class JobQueue:
         if self.history.exists():
             self.jobs = {job["id"]: job for job in json.loads(self.history.read_text())}
             for job in self.jobs.values():
+                if job["status"] == "done" and job.get("finished_at") is None:
+                    job["finished_at"] = self.last_progress_time(job)
+                if job["status"] == "awaiting_choice" and job.get("choice_at") is None:
+                    job["choice_at"] = self.last_progress_time(job)
                 if job["status"] in ("running", "rendering"):
                     job.update(status="interrupted", error="The server stopped during this job.")
                 if job["status"] == "uploading":
@@ -110,6 +160,7 @@ class JobQueue:
             self.expire_uploads()
             self.save()
         self.worker.start()
+        self.sweeper.start()
 
     def stop_process(self) -> None:
         proc = self.active
@@ -129,6 +180,8 @@ class JobQueue:
             self.stopping = True
             self.stop_process()
             self.changed.notify_all()
+        self.stop_sweeping.set()
+        self.sweeper.join()
         self.worker.join()
         self.push_worker.shutdown()
 
@@ -187,6 +240,56 @@ class JobQueue:
                     job.update(status="upload_failed", error="Upload expired after 30 minutes of inactivity.")
                     expired = True
             if expired:
+                self.save()
+
+    def last_progress_time(self, job: dict) -> float:
+        return max((e["at"] for e in self.progress(job["id"]) if e.get("at") is not None),
+                   default=datetime.fromisoformat(job["created_at"]).timestamp())
+
+    def expires_at(self, job: dict) -> float | None:
+        status = job["status"]
+        if status not in ("done", "cancelled", "error", "awaiting_choice"):
+            return None
+        picking = status == "awaiting_choice"
+        start = job.get("choice_at" if picking else "finished_at")
+        if start is None:
+            start = self.last_progress_time(job)
+        return start + (6 * 3600 if picking else self.clip_ttl)
+
+    def sweep_loop(self) -> None:
+        while not self.stop_sweeping.wait(60):
+            try:
+                self.expire_jobs()
+            except (OSError, ValueError):
+                logging.exception("Could not sweep expired jobs")
+
+    def expire_jobs(self) -> None:
+        with self.changed:
+            now = time.time()
+            keys: dict[str, str | None] = {}
+            def key(job: dict) -> str | None:
+                if job["id"] not in keys:
+                    keys[job["id"]] = cache_name(self.root, job)
+                return keys[job["id"]]
+
+            for job_id, job in self.jobs.items():
+                deadline = self.expires_at(job)
+                if deadline is None or deadline > now or job_id in self.incoming:
+                    continue
+                try:
+                    others = [j for j in self.jobs.values() if j is not job and j["status"] != "expired"]
+                    cache = key(job)
+                    if cache and any(key(j) == cache for j in others):
+                        cache = None
+                    remove_job_files(self.root, job_id, cache)
+                    if job["source"].lower().startswith(("http://", "https://")) and all(
+                            j["source"] != job["source"] for j in others):
+                        source_path(self.root, job).unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    logging.exception("Could not expire job %s", job_id)
+                    continue
+                self.jobs[job_id] = {k: job[k] for k in ("id", "name", "created_at")} | {
+                    "status": "expired", "expired_at": now}
                 self.save()
 
     @staticmethod
@@ -358,7 +461,7 @@ class JobQueue:
                                  and (out / e["result"]["filename"]).is_file()}
                     pending = [i for i in job["selected"] if i not in completed]
                     if not pending:
-                        job.update(status="done", error=None)
+                        job.update(status="done", error=None, finished_at=time.time())
                         self.finish(job)
                         continue
                     command.extend(["--only", ",".join(map(str, pending)),
@@ -407,7 +510,7 @@ class JobQueue:
                     reason = last.get("message") if last.get("stage") == "error" else None
                     job.update(status=more["previous"] if more else "error", error=reason or f"ClipForge exited with code {code}.")
                 elif not rendering and last.get("stage") == "pick":
-                    job.update(status="awaiting_choice", candidates=last["candidates"], suggested=last["suggested"])
+                    job.update(status="awaiting_choice", choice_at=time.time(), candidates=last["candidates"], suggested=last["suggested"])
                     job.update(content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
                     if more and last.get("added") == 0:
                         job["status"] = more["previous"]
@@ -415,7 +518,7 @@ class JobQueue:
                         top = job["candidates"][:int(options["clips"])]
                         self.queue_render(job, [c["index"] for c in top])
                 elif last.get("stage") == "done":
-                    job["status"] = "done"
+                    job.update(status="done", finished_at=time.time())
                 else:
                     job.update(status=more["previous"] if more else "error",
                                error="ClipForge exited without a final progress record.")
@@ -468,6 +571,7 @@ class JobQueue:
         result = {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions", "last_chunk")}
         if job["status"] == "uploading" and job["id"] in self.incoming:
             result["upload"] = {**job["upload"], "received": self.incoming[job["id"]]}
+        result["expires_at"] = self.expires_at(job)
         return result
 
     def detail(self, job_id: str) -> dict:
@@ -511,6 +615,7 @@ class JobQueue:
                 if finished:
                     # Cancelling an extra render keeps the job and its finished clips.
                     job.update(status="done", error=None)
+                    job.setdefault("finished_at", self.last_progress_time(job))
                     job.pop("queued_at", None)
                     self.save()
                     return {"id": job_id, "status": "done"}
@@ -727,17 +832,39 @@ def create_app(root: Path = ROOT) -> FastAPI:
     def retry(job_id: str) -> dict:
         return app.state.queue.retry(job_id)
 
-    def source_path(job: dict) -> Path:
-        source = job["source"]
-        if source.lower().startswith(("http://", "https://")):
-            return download_path(root / "input", source)
-        return Path(source)
+    @app.get("/api/jobs/{job_id}/download.zip")
+    def download_zip(job_id: str) -> StreamingResponse:
+        queue = app.state.queue
+        with queue.changed, ExitStack() as handles:
+            job = queue.get(job_id)
+            if job["status"] == "expired":
+                raise HTTPException(410, "These clips expired.")
+            directory = root / "output" / job_id
+            files = {}
+            if job["status"] not in ("done", "cancelled", "error"):
+                raise HTTPException(409, "Wait for rendering to finish.")
+            if directory.resolve() != root.resolve() / "output" / job_id:
+                raise HTTPException(404, "Clip directory unavailable.")
+            for path in sorted(directory.rglob("*.mp4")):
+                if any(part.startswith("tmp") for part in path.relative_to(directory).parts[:-1]):
+                    continue
+                if path.is_file() and path.resolve() == directory.resolve() / path.relative_to(directory):
+                    files[path.relative_to(directory).as_posix()] = handles.enter_context(path.open("rb"))
+            if not files:
+                raise HTTPException(404, "No finished clips.")
+            opened = handles.pop_all()
+            return StreamingResponse(zip_chunks(files, opened), media_type="application/zip",
+                                     background=BackgroundTask(opened.close),
+                                     headers={"Content-Disposition": f'attachment; filename="clips-{job_id}.zip"'})
 
     @app.get("/media/source/{job_id}")
     def source(job_id: str) -> FileResponse:
         queue = app.state.queue
         with queue.changed:
-            path = source_path(queue.get(job_id))
+            job = queue.get(job_id)
+            if job["status"] == "expired":
+                raise HTTPException(410, "Source expired.")
+            path = source_path(root, job)
             if not path.is_file():
                 raise HTTPException(404, "Source video unavailable.")
             mime = mimetypes.guess_type(path.name)[0] or ""
@@ -750,17 +877,18 @@ def create_app(root: Path = ROOT) -> FastAPI:
         with queue.changed:
             job = queue.get(job_id)
             directory = root / "output" / job_id
+            if job["status"] == "expired":
+                raise HTTPException(410, "Poster expired.")
             target = directory / f"{rank:02d}.poster.jpg"
             if target.is_file():
                 return FileResponse(target)
-            path = source_path(job)
+            path = source_path(root, job)
             if not path.is_file():
                 raise HTTPException(404, "Source video unavailable.")
             moment = next((c for c in job.get("candidates", []) if c["index"] == rank), None)
             directory.mkdir(exist_ok=True)
         if moment is None and "candidates" not in job:
             # Early jobs stored their selection only in the pipeline cache.
-            from .cli import file_id, slug
             selection = root / "work" / f"{slug(path.stem)}-{file_id(path)}" / "clips.json"
             if selection.is_file():
                 clips = json.loads(selection.read_text())["clips"]

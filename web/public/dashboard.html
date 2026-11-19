@@ -493,6 +493,8 @@
         border-color: #2b2b2b;
       }
 
+      tr.expired { filter: grayscale(1); opacity: .7; }
+
       .pill.status-done {
         color: #c8c8c8;
         background: #1c1c1c;
@@ -737,6 +739,7 @@
           awaiting_choice: "Waiting for pick",
           rendering: "Rendering",
           done: "Done",
+          expired: "Expired",
           error: "Error",
           interrupted: "Interrupted",
           cancelled: "Cancelled",
@@ -1122,6 +1125,7 @@
           }
 
           const statusKey = job.status || "unknown";
+          tr.classList.toggle("expired", statusKey === "expired");
           const pillClass = `pill status-${statusKey}`;
           if (r.pill.className !== pillClass) {
             r.pill.className = pillClass;

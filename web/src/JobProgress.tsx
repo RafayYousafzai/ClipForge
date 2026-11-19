@@ -2,8 +2,8 @@ import type { ReactNode } from 'react'
 import { useLayoutEffect, useRef, useState } from 'react'
 
 type Upload = { received: number; size: number }
-export type Status = 'uploading' | 'upload_failed' | 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled'
-export type Job = { id: string; name: string; created_at: string; status: Status; upload?: Upload; error: string | null }
+export type Status = 'uploading' | 'upload_failed' | 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled' | 'expired'
+export type Job = { id: string; name: string; created_at: string; status: Status; expires_at: number | null; upload?: Upload; error: string | null }
 type Moment = { index: number; title: string; hook: string; score: number; reason: string }
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
@@ -187,7 +187,7 @@ export function Analysis({ job }: { job: Detail }) {
 type Preview = Moment & { url: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
 
 function Poster({ clip, jobId, midpoint, open, children, download }: {
-  clip: Preview; jobId: string; midpoint?: number; open: () => void; children?: ReactNode; download?: boolean
+  clip: Preview; jobId: string; midpoint?: number; open: () => void; children?: ReactNode; download?: string
 }) {
   const [missingPoster, setMissingPoster] = useState(false)
   const [hover, setHover] = useState(false)
@@ -211,7 +211,7 @@ function Poster({ clip, jobId, midpoint, open, children, download }: {
           src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`} />}
       </button>
       {label && <span className="duration">{label}</span>}
-      {download && <a className="poster-action" href={clip.url} download aria-label={`Download ${clip.hook}`}>↓</a>}
+      {download && <a className="poster-action" href={clip.url} download title={download} aria-label={`Download ${clip.hook}`}>↓</a>}
       {children}
     </div>
     <div className="clip-info"><h3>{clip.hook}</h3><p>Score {clip.score}{label && ` · ${label}`}</p></div>
@@ -286,7 +286,7 @@ export function Picker({ job, busy, choose, children, only, output }: { children
   </section>
 }
 
-export function Results({ job }: { job: Detail }) {
+export function Results({ job, notice }: { job: Detail; notice: string }) {
   const [preview, setPreview] = useState<string | null>(null)
   const ratio: Record<string, string> = { vertical: 'Vertical 9:16', landscape: 'Landscape 16:9', square: 'Square 1:1' }
   const lang: Record<string, string> = { roman: 'Auto language', english: 'English', native: 'Native script', auto: 'Auto language' }
@@ -302,7 +302,7 @@ export function Results({ job }: { job: Detail }) {
   const card = (clip: Detail['clips'][number]) => {
     const candidate = job.candidates.find(c => c.index === clip.index)
     return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, duration: candidate?.duration }}
-      midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download />
+      midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download={notice} />
   }
   return <section className="results">
     <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{pending.length > 0 && ` + ${pending.length} in progress`}</span></h2></div>

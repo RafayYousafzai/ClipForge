@@ -30,7 +30,7 @@ function ding() {
 
 const statusLabel: Record<Status, string> = {
   uploading: 'Uploading', upload_failed: 'Upload failed', queued: 'Queued', running: 'Analyzing', awaiting_choice: 'Choose your clips', rendering: 'Rendering',
-  interrupted: 'Interrupted', done: 'Done', error: 'Failed', cancelled: 'Cancelled',
+  interrupted: 'Interrupted', done: 'Done', error: 'Failed', cancelled: 'Cancelled', expired: 'Expired',
 }
 
 type Option = readonly [value: string, label: string]
@@ -228,6 +228,18 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'cancel' | 'remove' | null>(null)
   const live = ['uploading', 'queued', 'running', 'rendering'].includes(job.status)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (job.expires_at == null) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [job.expires_at])
+  const seconds = (job.expires_at ?? 0) - now / 1000
+  const remaining = seconds < 60 ? 'less than a minute' : `${Math.ceil(seconds / 60)} min`
+  const retention = "Clips are kept for 1 hour after they're ready."
+  const notice = job.expires_at == null ? retention
+    : `⏳ These clips are deleted automatically in ${remaining} — download the ones you want.`
   const previous = useRef(job.status)
   const pct = job.status === 'uploading' && job.upload ? uploadPercent(job.upload) : job.progress[job.progress.length - 1]?.pct ?? 0
   useEffect(() => {
@@ -271,6 +283,9 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
       <button className="text-button" onClick={newJob}>← New job</button>
       <div className="job-heading"><h1>{statusLabel[job.status]}<em>.</em></h1>
         <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p></div>
+      {done && <div className="expiry-notice">{notice}
+        <a className="compact-button" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>
+      </div>}
       <div className="summary-row">{done && <JobSummary job={job} />}
         <div className="job-actions"><CopyLink id={job.id} />{confirm ? <div className="confirm">
           <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
@@ -280,6 +295,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         </div>
       </div>
     </header>
+    {job.status === 'expired' ? <p>These clips expired and were deleted. Upload the video again to make new clips.</p> :
     <div className={done || stage === 'upload' ? undefined : 'job-grid'}>
       {!done && stage !== 'upload' && <aside className="job-rail" aria-label="Job progress and controls">
         <Timeline job={job}>
@@ -307,16 +323,17 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
           </label>}
         </>}
         {stage === 'analysis' && <Analysis job={job} />}
+        {stage === 'pick' && <p>{retention}</p>}
         {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>{reveal}</Picker>}
         {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>
           <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
         {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}
-        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} />}
+        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} notice={notice} />}
         {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
           search={query => advance('more', query)} remake={() => setRemaking(true)} />}
       </section>
-    </div>
+    </div>}
   </section>
 }
 
@@ -414,7 +431,7 @@ export default function App() {
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :
-        <ul>{jobs.map(j => <li key={j.id}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
+        <ul>{jobs.map(j => <li key={j.id} className={j.status === 'expired' ? 'expired' : undefined}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
           if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(j.id) }
         }}>
           <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}{j.status === 'uploading' && j.upload && ` ${uploadPercent(j.upload)}%`}</span>

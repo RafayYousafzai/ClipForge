@@ -17,7 +17,7 @@ from . import facecam, hype, media, moments, reframe, signals, transcribe
 from .captions import assess_words, localize, reliable_captions
 from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
 from .moments import VIBES
-from .ops import workspace_lock
+from .ops import file_id, slug, workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,18 +28,6 @@ OUT_DIR = ROOT / "output"
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
-
-
-def slug(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:50] or "clip"
-
-
-def file_id(p: Path) -> str:
-    h = hashlib.sha1()
-    h.update(str(p.stat().st_size).encode())
-    with p.open("rb") as f:
-        h.update(f.read(4 * 1024 * 1024))
-    return h.hexdigest()[:12]
 
 
 class Progress:

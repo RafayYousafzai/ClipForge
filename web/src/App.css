@@ -227,3 +227,7 @@ legend { margin-bottom: .55rem; }
 .group-title { margin: 0 0 14px; font-size: 14px; font-weight: 600; color: #bdbdbd; letter-spacing: .01em; }
 .jump-make { float: right; text-decoration: none; margin-top: 4px; }
 html { scroll-behavior: smooth; }
+
+.expiry-notice { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin: 1rem 0; padding: .85rem 1rem; border-left: 3px solid #f4cf58; background: #332d18; color: #ffe28a; }
+.expiry-notice a { color: inherit; white-space: nowrap; }
+.history .expired { color: var(--muted); }

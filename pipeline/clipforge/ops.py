@@ -1,5 +1,6 @@
 """Local maintenance commands used by the ClipForge launcher."""
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -12,6 +13,34 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LABEL = "com.clipforge.server"
+
+
+def slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:50] or "clip"
+
+
+def file_id(p: Path) -> str:
+    h = hashlib.sha1()
+    h.update(str(p.stat().st_size).encode())
+    with p.open("rb") as f:
+        h.update(f.read(4 * 1024 * 1024))
+    return h.hexdigest()[:12]
+
+
+def remove_job_files(root: Path, job_id: str, cache: str | None) -> None:
+    if job_id == "web-jobs" or not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
+        raise ValueError("Invalid job ID")
+    directories = ["output", "render/public/jobs", "work", "work/web-jobs", "input/uploads"]
+    for directory in directories:
+        parent = root / directory
+        if parent.resolve() != root.resolve() / directory:
+            raise OSError(f"Unexpected directory link: {parent}")
+    if cache and re.fullmatch(r"[a-z0-9-]+-[0-9a-f]{12}", cache):
+        for directory in ("work", "render/public/jobs"):
+            remove_tree(root / directory / cache)
+
+    for directory in directories:
+        remove_tree(root / directory / job_id)
 
 
 @contextmanager

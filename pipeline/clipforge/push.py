@@ -35,7 +35,7 @@ class SubscribeRequest(BaseModel):
     subscription: Subscription
 
 
-TITLES = {"awaiting_choice": "Your moments are ready to pick", "done": "Your clips are ready 🎬",
+TITLES = {"awaiting_choice": "Your moments are ready to pick", "done": "Your clips are ready 🎬 — download within 1 hour.",
           "error": "ClipForge couldn't finish your job"}
 
 
