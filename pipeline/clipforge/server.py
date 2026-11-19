@@ -34,6 +34,17 @@ LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
 
 class RenderRequest(BaseModel):
     clips: list[StrictInt]
+    format: Literal["vertical", "landscape", "square"] | None = None
+    style: Literal["bold", "clean", "neon"] | None = None
+    captions: Literal["auto", "roman", "english", "native"] | None = None
+
+
+def variant_name(options: dict, render: dict) -> str:
+    """'' for the job's original output options, else e.g. 'landscape-bold-english'."""
+    keys = ("format", "style", "captions")
+    base = (options.get("format", "vertical"), options.get("style"), options.get("captions"))
+    want = tuple(render.get(k) or b for k, b in zip(keys, base))
+    return "" if want == base else "-".join(str(v) for v in want)
 
 
 class MoreRequest(BaseModel):
@@ -145,11 +156,12 @@ class JobQueue:
         job["chosen_at"] = job["queued_at"]
         self.changed.notify()
 
-    def choose(self, job_id: str, indices: list[int]) -> dict:
+    def choose(self, job_id: str, indices: list[int], render: dict | None = None) -> dict:
         with self.changed:
             job = self.get(job_id)
-            if job["status"] != "awaiting_choice":
-                raise HTTPException(409, "This job is no longer waiting for a choice.")
+            if job["status"] not in ("awaiting_choice", "done"):
+                raise HTTPException(409, "Wait for this job to finish before rendering.")
+            job["render_options"] = {k: v for k, v in (render or {}).items() if v}
             available = {c["index"] for c in job["candidates"]}
             if not indices or len(indices) != len(set(indices)) or not available.issuperset(indices):
                 raise HTTPException(422, "Choose one or more distinct candidate ranks from this job.")
@@ -201,23 +213,26 @@ class JobQueue:
                 run = self.runs / job_id
                 options = job["options"]
                 lo, hi = LENGTHS[options["length"]]
-                out = self.root / "output" / job_id
+                rendering = bool(job.get("selected"))
+                render_opts = {**options, **(job.get("render_options") or {})} if rendering else options
+                variant = variant_name(options, job.get("render_options") or {}) if rendering else ""
+                out = self.root / "output" / job_id / variant if variant else self.root / "output" / job_id
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
-                           "--content", options.get("content", "auto"), "--format", options.get("format", "vertical"),
+                           "--content", options.get("content", "auto"), "--format", render_opts.get("format", "vertical"),
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
-                           "--style", options["style"], "--captions", options["captions"],
+                           "--style", render_opts["style"], "--captions", render_opts["captions"],
                            "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
                 if options.get("chat"):
                     command.extend(["--chat", str(run / "chat.json")])
                 job.pop("queued_at", None)
-                rendering = bool(job.get("selected"))
                 more = job.get("more")
                 if not more:
                     command.append("--instructions=" + options["instructions"])
                 if rendering:
                     completed = {e["clip"] for e in self.progress(job_id)
-                                 if "result" in e and (out / e["result"]["filename"]).is_file()}
+                                 if "result" in e and e.get("variant", "") == variant
+                                 and (out / e["result"]["filename"]).is_file()}
                     pending = [i for i in job["selected"] if i not in completed]
                     if not pending:
                         job.update(status="done", error=None)
@@ -225,6 +240,7 @@ class JobQueue:
                         continue
                     command.extend(["--only", ",".join(map(str, pending))])
                     job["attempt"] = job.get("attempt", 0) + 1
+                    job.setdefault("attempt_variants", {})[str(job["attempt"])] = variant
                     progress_file = run / f"render-{job['attempt']}.jsonl"
                 elif more:
                     query = more["query"]
@@ -303,6 +319,10 @@ class JobQueue:
                 events.append({"stage": "interrupted", "pct": previous.get("pct", 40),
                                "at": previous.get("at"), "message": "Render interrupted"})
             batch = self.read_events(run / f"render-{attempt}.jsonl")
+            variant = job.get("attempt_variants", {}).get(str(attempt), "")
+            if variant:
+                for event in batch:
+                    event["variant"] = variant
             events.extend(batch)
             previous_batch = batch
         for path in sorted(run.glob("more-*.jsonl")):
@@ -336,8 +356,11 @@ class JobQueue:
                 if "result" in event:
                     result = event["result"]
                     rank = event["clip"]
-                    clips[rank] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
-                        "index": rank, "url": f"/media/{job_id}/{quote(result['filename'])}"}
+                    variant = event.get("variant", "")
+                    path = f"{variant}/{result['filename']}" if variant else result["filename"]
+                    clips[(variant, rank)] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
+                        "index": rank, "url": f"/media/{job_id}/{quote(path)}", "variant": variant,
+                        "format": variant.split("-")[0] if variant else job["options"].get("format", "vertical")}
             return {**self.summary(job), "progress": events, "suggested": suggested,
                     "candidates": job.get("candidates", []), "clips": list(clips.values())}
 
@@ -493,7 +516,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
 
     @app.post("/api/jobs/{job_id}/render", status_code=202)
     def render(job_id: str, request: RenderRequest) -> dict:
-        return app.state.queue.choose(job_id, request.clips)
+        return app.state.queue.choose(job_id, request.clips, request.model_dump(exclude={"clips"}))
 
     @app.post("/api/jobs/{job_id}/more", status_code=202)
     def more(job_id: str, request: MoreRequest) -> dict:

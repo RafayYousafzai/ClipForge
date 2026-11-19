@@ -247,7 +247,16 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
     previous.current = job.status
     return () => { document.title = title }
   }, [job.status, live, pct])
+  const [output, setOutput] = useState(() => ({
+    format: job.options?.format ?? 'vertical', style: job.options?.style ?? 'bold', captions: job.options?.captions ?? 'auto' }))
+  const [repick, setRepick] = useState(false)
+  const outputControls = <div className="output-options">
+    <Options label="Format" choices={formats} initial={job.options?.format ?? 'vertical'} value={output.format} onChange={format => setOutput({ ...output, format })} />
+    <Options label="Style" choices={styles} initial={job.options?.style ?? 'bold'} value={output.style} onChange={style => setOutput({ ...output, style })} />
+    <Options label="Captions" choices={languages} initial={job.options?.captions ?? 'auto'} value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
+  </div>
   async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[] }) {
+    if (action === 'render') { data = { ...data, ...output } as { clips: number[] }; setRepick(false) }
     setPending(true)
     setError('')
     try {
@@ -294,7 +303,10 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
       <section className="job-stage" aria-label={statusLabel[job.status]} key={stage}>
         {(job.error || error) && <p className="notice" role="alert">{error || job.error}</p>}
         {stage === 'analysis' && <Analysis job={job} />}
-        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })}>{more}</Picker>}
+        {stage === 'pick' && <>{outputControls}<Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })}>{more}</Picker></>}
+        {done && repick && <>{outputControls}<Picker all job={job} busy={pending} choose={clips => advance('render', { clips })}>
+          <button className="compact-button" onClick={() => setRepick(false)}>Close</button></Picker></>}
+        {done && !repick && job.candidates.length > 0 && <button className="compact-button make-version" onClick={() => setRepick(true)}>↻ Make another version (16:9, 1:1, other style)</button>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
         {(stage === 'clips' || stage === 'stopped') && <Results job={job}>{done && more}</Results>}
       </section>

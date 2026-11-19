@@ -211,3 +211,7 @@ legend { margin-bottom: .55rem; }
   .analysis-status p { display: none; }
   ::view-transition-old(job-stage), ::view-transition-new(job-stage) { animation: none; }
 }
+
+.output-options { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 0 0 24px; }
+.output-options fieldset { margin: 0; }
+.make-version { margin: 0 0 20px; }

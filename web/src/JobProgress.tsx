@@ -16,7 +16,8 @@ export type Detail = Job & {
   new_from?: number | null
   selected?: number[]
   queued_at?: number
-  clips: (Moment & { url: string })[]
+  clips: (Moment & { url: string; variant?: string; format?: string })[]
+  options?: { format?: string; style?: string; captions?: string }
 }
 
 const stages = ['Download', 'Listen', 'Find', 'Pick', 'Edit', 'Render']
@@ -223,8 +224,8 @@ function Lightbox({ clips, index, select, close }: {
   </dialog>
 }
 
-export function Picker({ job, busy, choose, children }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void }) {
-  const available = job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
+export function Picker({ job, busy, choose, children, all = false }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void; all?: boolean }) {
+  const available = all ? job.candidates : job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
   const firstNew = job.new_from ?? 1
   const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
   const previews = moments.map(c => ({ ...c, url: `/media/source/${job.id}` }))
@@ -256,27 +257,32 @@ export function Picker({ job, busy, choose, children }: { children?: ReactNode; 
 }
 
 export function Results({ job, children }: { job: Detail; children?: ReactNode }) {
-  const [preview, setPreview] = useState<number | null>(null)
-  const clips = [...job.clips].sort((a, b) => a.index - b.index)
-  const current = clips.findIndex(c => c.index === preview)
+  const [preview, setPreview] = useState<string | null>(null)
+  const ratio: Record<string, string> = { vertical: '9:16', landscape: '16:9', square: '1:1' }
+  const clips = [...job.clips].sort((a, b) => a.index - b.index || (a.variant ?? '').localeCompare(b.variant ?? ''))
+  const variants = new Set(clips.map(c => c.variant ?? '')).size > 1
+  const current = clips.findIndex(c => c.url === preview)
   const rendering = job.status === 'rendering'
-  const indices = [...new Set([...job.clips.map(c => c.index), ...(rendering ? job.selected ?? [] : [])])].sort((a, b) => a - b)
+  const pending = rendering ? (job.selected ?? []).filter(i => !('result' in ([...job.progress].reverse().find(e => e.clip === i) ?? {}))) : []
   return <section className="results">
-    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{rendering && ` / ${indices.length}`}</span></h2>{children}</div>
-    {!indices.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
-    <div className="clip-grid">{indices.map(index => {
-      const clip = job.clips.find(c => c.index === index)
-      const candidate = job.candidates.find(c => c.index === index)
-      if (clip) return <Poster jobId={job.id} key={index} clip={{ ...clip, duration: candidate?.duration }}
+    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{rendering && pending.length > 0 && ` + ${pending.length}`}</span></h2>{children}</div>
+    {!clips.length && !pending.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
+    <div className="clip-grid">{clips.map(clip => {
+      const candidate = job.candidates.find(c => c.index === clip.index)
+      const hook = variants && clip.format ? `${clip.hook} · ${ratio[clip.format] ?? clip.format}` : clip.hook
+      return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, hook, duration: candidate?.duration }}
         midpoint={candidate && (candidate.start + candidate.end) / 2}
-        open={() => setPreview(index)} download />
+        open={() => setPreview(clip.url)} download />
+    })}{pending.map(index => {
+      const candidate = job.candidates.find(c => c.index === index)
       const event = [...job.progress].reverse().find(e => e.clip === index)
       const pct = event?.clip_pct ?? 0
-      return <article className="clip-card" key={index}>
+      return <article className="clip-card" key={`pending-${index}`}>
         <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
           <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
         <div className="clip-info"><h3>{candidate?.hook}</h3></div></article>
     })}</div>
-    {current >= 0 && <Lightbox clips={clips} index={current} select={setPreview} close={() => setPreview(null)} />}
+    {current >= 0 && <Lightbox clips={clips.map((c, i) => ({ ...c, index: i }))} index={current}
+      select={i => setPreview(clips[i]?.url ?? null)} close={() => setPreview(null)} />}
   </section>
 }
