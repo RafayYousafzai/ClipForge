@@ -4,7 +4,7 @@ import {
   AbsoluteFill, Audio, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
   spring, staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
-import type {ClipProps, Word} from './types';
+import type {ClipProps, Segment, Word} from './types';
 
 const {fontFamily} = getInfo();
 const font = new FontFace(fontFamily, `url("${staticFile('fonts/Montserrat-latin.woff2')}")`, {weight: '900'});
@@ -39,7 +39,7 @@ const palettes = {
   neon: {box: '#5afae4', ink: '#071f2c', size: 80, shadow: '0 3px #412269, 0 6px #26103e, 0 0 18px #bc65ff'},
 };
 
-export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook, cutFrames = [], style = 'bold', musicSrc}: ClipProps) => {
+export const Clip = ({videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, emphasis, hook, cutFrames = [], style = 'bold', musicSrc}: ClipProps) => {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
@@ -54,24 +54,56 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
     }
     return events;
   }, [words, keywords, fps, durationInFrames]);
-  const beat = beats.filter(f => f <= frame).at(-1) ?? 0;
-  const pulse = (age: number, hookBeat: boolean) => {
-    const amount = interpolate(age, hookBeat ? [0, 3, 10, 23] : [0, 6, 12, 24],
-      hookBeat ? [0.55, 1, 0.8, 0] : [0, 1, 0.8, 0], clamp);
-    return 0.12 * amount * amount * (3 - 2 * amount);
-  };
-  const cut = cutFrames.filter(f => f <= frame).at(-1);
-  const nextCut = cutFrames.find(f => f > frame);
-  const preCut = nextCut === undefined ? 0 : interpolate(nextCut - frame, [0, 5], [0.05, 0], clamp);
-  const beatZoom = cut !== undefined && cut > beat
-    ? Math.max(0.05, pulse(cut - beat, beat === 0)) * interpolate(frame - cut, [0, 3], [1, 0], clamp)
-    : pulse(frame - beat, beat === 0);
-  const scale = Math.max(height / srcHeight, width / srcWidth) * (1 + Math.max(preCut, beatZoom));
-  const videoWidth = srcWidth * scale;
-  const videoHeight = srcHeight * scale;
-  const center = srcHeight >= srcWidth || crop.length === 0 ? 0.5 : crop.length === 1
-    ? crop[0].x : interpolate(time, crop.map((k) => k.t), crop.map((k) => k.x), clamp);
-  const left = Math.min(0, Math.max(width - videoWidth, width / 2 - videoWidth * center));
+  const zoomEvents = useMemo(() => {
+    const accents = new Set(words.filter(w => w.marked ?? keywords.has(normalize(w.text)))
+      .map(w => Math.round(w.start * fps)));
+    const events: {frame: number; kind: 'push' | 'punch' | 'reset'}[] = [];
+    const cuts = new Set(cutFrames);
+    for (const f of [...new Set([...beats, ...cutFrames])].sort((a, b) => a - b)) {
+      const last = events.at(-1)?.kind;
+      if ((cuts.has(f) || events.length % 4 === 3) && last !== 'reset' && !accents.has(f)) {
+        events.push({frame: f, kind: 'reset'});
+        continue;
+      }
+      const preferred = accents.has(f) ? 'punch' : 'push';
+      events.push({frame: f, kind: preferred === last ? 'reset' : preferred});
+    }
+    return events;
+  }, [beats, cutFrames, words, keywords, fps]);
+  const event = zoomEvents.filter(e => e.frame <= frame).at(-1)!;
+  const age = frame - event.frame;
+  const zoom = event.kind === 'reset' ? 1 : event.kind === 'punch'
+    ? interpolate(age, [0, 4], [1, 1.15], clamp)
+    : interpolate(age, [0, 3 * fps], [1, 1.08], clamp);
+  const segment = segments?.find(s => s.start <= time && time < s.end);
+  const layout = segment?.layout ?? (segments ? 'wide' : 'single');
+  const legacyCenter = crop.length > 1
+    ? interpolate(time, crop.map(k => k.t), crop.map(k => k.x), clamp) : crop[0]?.x ?? .5;
+  function position(key: 'cropX' | 'cropY' | 'topX' | 'topY' | 'bottomX' | 'bottomY', shot?: Segment) {
+    const points = shot?.positions;
+    if (points && points.length > 1) {
+      const next = points.findIndex(p => p.t > time);
+      if (next < 0) return points[points.length - 1][key] ?? .5;
+      if (next === 0) return points[0][key] ?? .5;
+      const a = points[next - 1], b = points[next];
+      const from = a[key] ?? .5, to = b[key] ?? .5;
+      return Math.abs(to - from) > .035 ? from : interpolate(time, [a.t, b.t], [from, to], clamp);
+    }
+    return shot?.[key] ?? (key === 'cropX' ? legacyCenter : .5);
+  }
+  const src = staticFile(videoSrc);
+  const trimBefore = frame === 0 ? hookFrame : 0;
+  function panel(panelHeight: number, y: number, centerX: number, centerY: number) {
+    const scale = Math.max(width / srcWidth, panelHeight / srcHeight) * zoom;
+    const w = srcWidth * scale, h = srcHeight * scale;
+    return <div style={{position: 'absolute', top: y, width, height: panelHeight, overflow: 'hidden'}}>
+      <OffthreadVideo src={src} muted trimBefore={trimBefore} style={{
+        position: 'absolute', width: w, height: h, maxWidth: 'none',
+        left: Math.min(0, Math.max(width - w, width / 2 - w * centerX)),
+        top: Math.min(0, Math.max(panelHeight - h, panelHeight / 2 - h * centerY)),
+      }}/>
+    </div>;
+  }
   const chunks = useMemo(() => chunkWords(words), [words]);
   const active = chunks.find((chunk) => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
   const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + 0.55).at(-1);
@@ -80,10 +112,19 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
   const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
   return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: `${fontFamily}, "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`, fontWeight: 900}}>
-    {videoSrc && <OffthreadVideo src={staticFile(videoSrc)} style={{
-      position: 'absolute', width: videoWidth, height: videoHeight, maxWidth: 'none',
-      top: (height - videoHeight) / 2, transform: `translateX(${left}px)`,
-    }}/>}
+    {videoSrc && <>
+      <Audio src={src}/>
+      {layout === 'wide' && <>
+        <OffthreadVideo muted src={src} style={{width, height, objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>
+        <OffthreadVideo muted src={src} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
+      </>}
+      {layout === 'single' && panel(height, 0, position('cropX', segment), position('cropY', segment))}
+      {layout === 'split' && <>
+        {panel(height / 2, 0, position('topX', segment), position('topY', segment))}
+        {panel(height / 2, height / 2, position('bottomX', segment), position('bottomY', segment))}
+        <div style={{position: 'absolute', top: height / 2 - 2, width, height: 4, background: 'white'}}/>
+      </>}
+    </>}
     {beats.map(f => <Sequence key={f} from={f} durationInFrames={9}>
       <Audio src={staticFile('sfx/whoosh.wav')} volume={f === 0 ? 0.35 : 0.22}/>
     </Sequence>)}
@@ -97,9 +138,9 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
     {emojiWord && <div style={{position: 'absolute', top: '55%', width: '100%', textAlign: 'center',
       fontSize: 115, transform: `scale(${0.7 + 0.3 * enter(emojiWord.start)})`}}>{emojiWord.emoji}</div>}
     {active && <div style={{
-      position: 'absolute', top: '68%', left: '4%', width: '92%', textAlign: 'center',
+      position: 'absolute', top: layout === 'split' ? '50%' : '68%', left: '4%', width: '92%', textAlign: 'center',
       transform: `translateY(-50%) scale(${0.86 + 0.14 * enter(active[0].start)})`,
-      fontSize: palette.size, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
+      fontSize: palette.size * 1.15, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
       WebkitTextStroke: '5px #171820', paintOrder: 'stroke', textShadow: palette.shadow,
     }}>
       {active.map((word, i) => {
@@ -124,7 +165,7 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
     }}>
       <div style={{
         display: 'inline-block', maxWidth: '84%', backgroundColor: 'white', color: 'black',
-        padding: '22px 38px', borderRadius: 30, fontSize: 66, lineHeight: 1.12,
+        padding: '22px 38px', borderRadius: 30, fontSize: 66 * 1.3, lineHeight: 1.12,
         overflowWrap: 'anywhere', opacity: fade,
         transform: `rotateX(${-12 * (1 - enter(0))}deg) scale(${1.15 - 0.15 * enter(0)})`,
       }}>{hook}</div>

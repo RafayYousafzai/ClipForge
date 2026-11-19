@@ -1,7 +1,8 @@
 import tempfile
+import wave
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from clipforge.captions import localize
 from clipforge.transcribe import resolve_language, transcribe
@@ -82,14 +83,36 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual(localize(words, "roman", Path(directory)), words)
         ask.assert_called_once()
 
-    @patch("clipforge.transcribe.detect_languages", return_value=["en", "hi", "hi", "en", "hi", "hi"])
-    def test_cached_majority_language_and_words(self, detect) -> None:
+    def test_language_vote_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "audio.wav"
+            with wave.open(str(audio), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                for second in range(120):
+                    wav.writeframes(second.to_bytes(2, "little") * 16000)
+            for last_hi, expected in [(-0.1, ("hi", True)), (-0.5, ("en", False))]:
+                # The first window favors Hindi by mean score, the second favors English.
+                scores = [[-0.4], [-0.3, -0.3], [-0.1], [-4], [-0.5], [last_hi]]
+                whisper = Mock()
+                whisper.transcribe.side_effect = [
+                    {"segments": [{"avg_logprob": score} for score in window]} for window in scores
+                ]
+                cache = root / f"{last_hi}.json"
+                with patch.dict("sys.modules", mlx_whisper=whisper):
+                    self.assertEqual(resolve_language(audio, cache), expected)
+                    self.assertEqual(resolve_language(root / "removed.wav", cache), expected)
+                calls = whisper.transcribe.call_args_list
+                self.assertEqual([call.kwargs["language"] for call in calls], ["en", "hi"] * 3)
+                for call, start in zip(calls, [15, 15, 45, 45, 75, 75]):
+                    samples = call.args[0]
+                    self.assertEqual(len(samples), 30 * 16000)
+                    self.assertEqual(samples[0] * 32768, start)
+
+    def test_cached_words(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             audio = root / "removed.wav"
-            for _ in range(2):
-                self.assertEqual(resolve_language(audio, root / "votes.json"), ("hi", True))
-            detect.assert_called_once()
             cache = root / "hi" / "words.json"
             cache.parent.mkdir()
             cache.write_text('[]')

@@ -1,45 +1,50 @@
 """Local transcription with word timestamps (MLX Whisper, runs on Apple Silicon GPU)."""
 import json
-import math
 import wave
-from collections import Counter
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import numpy as np
 
 MODEL = "mlx-community/whisper-large-v3-turbo"
 
 
-def detect_languages(audio: Path) -> list[str]:
-    import mlx.core as mx
-    import numpy as np
-    from mlx_whisper.audio import N_FRAMES, N_SAMPLES, SAMPLE_RATE, log_mel_spectrogram, pad_or_trim
-    from mlx_whisper.transcribe import ModelHolder
+def decode_score(samples: np.ndarray, language: str) -> float:
+    import mlx_whisper
 
-    model = ModelHolder.get_model(MODEL, mx.float16)
-    votes = []
-    with wave.open(str(audio), "rb") as wav:
-        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (SAMPLE_RATE, 1, 2):
-            raise ValueError("Expected 16 kHz mono PCM16 audio")
-        length = wav.getnframes()
-        count = max(1, min(6, math.ceil(length / N_SAMPLES)))
-        for i in range(count):
-            wav.setpos(i * max(0, length - N_SAMPLES) // max(1, count - 1))
-            samples = np.frombuffer(wav.readframes(N_SAMPLES), dtype="<i2").astype(np.float32) / 32768
-            mel = log_mel_spectrogram(pad_or_trim(mx.array(samples), N_SAMPLES), n_mels=model.dims.n_mels)
-            _, probabilities = model.detect_language(pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16))
-            votes.append(max(probabilities, key=probabilities.get))
-    return votes
+    result = mlx_whisper.transcribe(
+        samples, path_or_hf_repo=MODEL, language=language, task="transcribe",
+        word_timestamps=False, verbose=None, condition_on_previous_text=False,
+    )
+    scores = [segment["avg_logprob"] for segment in result["segments"]]
+    return sum(scores) / len(scores) if scores else float("-inf")
 
 
 def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
     if cache.exists():
-        votes = json.loads(cache.read_text())
-    else:
-        votes = detect_languages(audio)
-        pending = cache.with_suffix(".tmp")
-        pending.write_text(json.dumps(votes))
-        pending.replace(cache)
-    language = Counter(votes).most_common(1)[0][0]
-    return language, "hi" in votes and "en" in votes
+        decision = json.loads(cache.read_text())
+        return decision["language"], decision["mixed"]
+
+    window = 30 * 16000
+    hi_wins = 0
+    with wave.open(str(audio), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
+            raise ValueError("Expected 16 kHz mono PCM16 audio")
+        length = wav.getnframes()
+        for quarter in (1, 2, 3):
+            start = length * quarter // 4 - window // 2
+            wav.setpos(max(0, min(start, length - window)))
+            samples = np.frombuffer(wav.readframes(window), dtype="<i2").astype(np.float32) / 32768
+            english = decode_score(samples, "en")
+            if decode_score(samples, "hi") > english:
+                hi_wins += 1
+
+    language = "hi" if hi_wins >= 2 else "en"
+    mixed = hi_wins == 2
+    with NamedTemporaryFile("w", dir=cache.parent, delete=False) as pending:
+        json.dump({"language": language, "mixed": mixed}, pending)
+    Path(pending.name).replace(cache)
+    return language, mixed
 
 
 def transcribe(audio: Path, cache: Path, language: str) -> list[dict]:

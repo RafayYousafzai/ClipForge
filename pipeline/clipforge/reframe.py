@@ -1,99 +1,324 @@
-"""Track the speaker's face so the 9:16 crop follows them like a camera operator would."""
-import warnings
+"""Plan face-aware shots on the edited clip's timeline."""
+from __future__ import annotations
+
+import math
+import subprocess
+from dataclasses import dataclass, replace
+from itertools import groupby
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "face_detection_yunet_2023mar.onnx"
+if TYPE_CHECKING:
+    from mediapipe.tasks.python.vision import FaceLandmarker
+
+MODEL = Path(__file__).resolve().parents[1] / "models/face_landmarker.task"
+YUNET = MODEL.with_name("face_detection_yunet_2023mar.onnx")
+HZ = 10
 
 
-def track(clip_path: Path, sample_fps: float = 4.0) -> list[dict]:
-    """Returns keyframes [{t, x}] where x is the normalized horizontal center (0..1) of the subject."""
-    if not MODEL_PATH.is_file():
-        warnings.warn(f"YuNet model missing at {MODEL_PATH}. Using a centered crop.", stacklevel=2)
-        return [{"t": 0.0, "x": 0.5}]
-    cap = cv2.VideoCapture(str(clip_path))
+@dataclass(frozen=True)
+class Face:
+    x: float
+    y: float
+    width: float
+    height: float
+    mouth: float | None
+    motion: float = 0.
+
+
+class Tracker:
+    def __init__(self) -> None:
+        self.last: dict[int, tuple[int, Face]] = {}
+        self.next_id = 1
+
+    def update(self, tick: int, faces: list[Face]) -> dict[int, Face]:
+        pairs = []
+        for i, face in enumerate(faces):
+            for identity, (seen, prev) in self.last.items():
+                if tick - seen > 3:
+                    continue
+                distance = math.hypot((face.x - prev.x) / max(prev.width, .04),
+                                      (face.y - prev.y) / max(prev.height, .04))
+                if distance < .85:
+                    pairs.append((distance, identity, i))
+        assigned: dict[int, int] = {}
+        used = set()
+        for _, identity, i in sorted(pairs):
+            if i not in assigned and identity not in used:
+                assigned[i] = identity
+                used.add(identity)
+        result = {}
+        for i, face in enumerate(faces):
+            if i not in assigned:
+                assigned[i] = self.next_id
+                self.next_id += 1
+            result[assigned[i]] = face
+            self.last[assigned[i]] = tick, face
+        return result
+
+
+def rms(path: Path) -> np.ndarray:
+    audio = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1",
+                            "-ar", "16000", "-f", "f32le", "-"], capture_output=True, check=True)
+    pcm = np.frombuffer(audio.stdout, dtype="<f4")
+    pcm = np.pad(pcm, (0, (-len(pcm)) % 1600))
+    return np.sqrt(np.mean(pcm.reshape(-1, 1600) ** 2, axis=1))
+
+
+def winners(frames: list[dict[int, Face]], energy: np.ndarray, words: list[dict]) -> list[int | None]:
+    result = []
+    reference = max(.004, float(np.percentile(energy, 80))) if len(energy) else .004
+    for i, faces in enumerate(frames):
+        scores = []
+        if i < len(energy) and energy[i] > .002 and any(
+            w["start"] < (i + 1) / HZ and w["end"] > i / HZ for w in words
+        ):
+            # A centered six-sample window also gives the opening shot mouth evidence.
+            window = range(max(0, i - 2), min(len(energy), len(frames), i + 4))
+            for identity in faces:
+                ticks = [j for j in window if identity in frames[j]]
+                if len(ticks) < 3:
+                    continue
+                changes = []
+                for prev, tick in zip(ticks, ticks[1:]):
+                    if tick != prev + 1:
+                        continue
+                    face = frames[tick][identity]
+                    before = frames[prev][identity].mouth
+                    delta = face.motion if face.mouth is None or before is None else abs(face.mouth - before)
+                    changes.append(delta ** 2 * min(energy[tick] / reference, 2))
+                if changes:
+                    scores.append((float(np.mean(changes)), identity))
+        scores.sort(reverse=True)
+        confident = scores and scores[0][0] >= .012 ** 2 and (len(scores) == 1 or scores[0][0] > 1.35 * scores[1][0])
+        result.append(scores[0][1] if confident else None)
+    # Bridge short gaps between Whisper words only while the same face stays on screen.
+    for start in range(1, len(result)):
+        previous = result[start - 1]
+        if previous is None or result[start] is not None:
+            continue
+        end = start
+        while end < min(len(result), start + 3) and result[end] is None and previous in frames[end]:
+            end += 1
+        if end < len(result) and result[end] == previous and not any(
+            w["start"] < end / HZ and w["end"] > start / HZ for w in words
+        ):
+            result[start:end] = [previous] * (end - start)
+    return result
+
+
+def plan_shots(frames: list[dict[int, Face]], votes: list[int | None], energy: np.ndarray,
+               reactions: list[float]) -> tuple[list[tuple[int | None, ...]], list[int | None]]:
+    """Confirm turns offline, cutting at onset once seven consecutive samples agree."""
+    speakers: list[int | None] = []
+    current = None
+    turns = []
+    for candidate, group in groupby(votes):
+        length = sum(1 for _ in group)
+        required = 3 if current in (None, candidate) else 7
+        if candidate is not None and length >= required:
+            if candidate != current:
+                turns.append((len(speakers), candidate))
+            current = candidate
+            speakers.extend([current] * length)
+        else:
+            speakers.extend([None] * length)
+    shots: list[tuple[int | None, ...]] = [(s,) if s is not None else () for s in speakers]
+    for (a, first), (_, second), (c, third) in zip(turns, turns[1:], turns[2:]):
+        if first == third and c - a <= 3 * HZ:
+            for i in range(a, min(c + 7, len(frames))):
+                if first in frames[i] and second in frames[i] and speakers[i] in (first, second):
+                    shots[i] = tuple(sorted((first, second)))
+
+    last_end = 0
+    for moment in sorted(reactions):
+        center = round(moment * HZ)
+        for i in sorted(range(max(last_end, center - 4), min(len(energy), len(frames), center + 5)),
+                        key=lambda j: abs(j - center)):
+            baseline = energy[max(0, i - HZ):i]
+            if not len(baseline) or energy[i] < max(.008, 1.6 * np.median(baseline)):
+                continue
+            speaker = next((s for s in reversed(speakers[max(0, i - 5):i + 1]) if s is not None), None)
+            if speaker not in frames[i] or len(frames[i]) != 2:
+                continue
+            listener, = frames[i].keys() - {speaker}
+            end = i
+            while (end < min(i + 9, len(shots) - 1) and listener in frames[end]
+                   and speakers[end] in (None, speaker)):
+                end += 1
+            if end - i >= 6 and speaker in frames[end]:
+                shots[i:end] = [(listener,)] * (end - i)
+                shots[end] = (speaker,)
+                last_end = end + 1
+                break
+    last_speaker = None
+    last_focus = None
+    missing = 0
+    for i, faces in enumerate(frames):
+        if speakers[i] is not None:
+            last_speaker = speakers[i]
+        if faces:
+            missing = 0
+            if not shots[i]:
+                focus = last_speaker if last_speaker in faces else min(
+                    faces, key=lambda k: (math.hypot(faces[k].x - .5, faces[k].y - .5)
+                                          / math.sqrt(faces[k].width * faces[k].height),
+                                          -faces[k].width * faces[k].height, k))
+                shots[i] = (focus,)
+            last_focus = last_speaker if last_speaker in shots[i] else shots[i][0]
+        else:
+            missing += 1
+            if missing <= HZ:
+                shots[i] = (last_focus,)
+    return shots, speakers
+
+
+def crop_region(frame: np.ndarray, x: float, y: float, rx: float, ry: float) -> np.ndarray:
+    h, w = frame.shape[:2]
+    return frame[max(0, math.floor(y - ry)):min(h, max(0, math.ceil(y + ry))),
+                 max(0, math.floor(x - rx)):min(w, max(0, math.ceil(x + rx)))]
+
+
+def measure_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN, landmarker: FaceLandmarker,
+                  tracker: Tracker,
+                  tick: int, previous: dict[int, np.ndarray]) -> dict[int, Face]:
+    import mediapipe as mp
+
+    if frame.shape[0] < 720:
+        frame = cv2.resize(frame, None, fx=2, fy=2)
+    h, w = frame.shape[:2]
+    detector.setInputSize((w, h))
+    _, detections = detector.detect(frame)
+    faces = []
+    patches = []
+    for row in detections if detections is not None else ():
+        left, top, width, height = map(float, row[:4])
+        x, y = left + width / 2, top + height / 2
+        if width <= 0 or height <= 0 or not (0 <= x <= w and 0 <= y <= h):
+            continue
+        crop = crop_region(frame, x, y, 1.1 * width, 1.1 * height)
+        rgb = cv2.cvtColor(cv2.resize(crop, (256, 256)), cv2.COLOR_BGR2RGB)
+        landmarks = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)).face_landmarks
+        gap = None
+        if landmarks:
+            a, b = landmarks[0][13:15]
+            gap = math.hypot((a.x - b.x) * crop.shape[1], (a.y - b.y) * crop.shape[0]) / height
+        mx, my, nx, ny = row[10:14]
+        patch = crop_region(frame, (mx + nx) / 2, (my + ny) / 2,
+                            max(abs(nx - mx) * .75, width * .12), height * .12)
+        patches.append(cv2.cvtColor(cv2.resize(patch, (32, 16)), cv2.COLOR_BGR2GRAY) if patch.size else None)
+        faces.append(Face(x / w, y / h, width / w, height / h, gap))
+    tracked = tracker.update(tick, faces)
+    current = {}
+    for identity, patch in zip(tracked, patches, strict=True):
+        if patch is not None:
+            if identity in previous:
+                motion = float(cv2.absdiff(patch, previous[identity]).mean()) / 255
+                tracked[identity] = replace(tracked[identity], motion=motion)
+            current[identity] = patch
+    previous.clear()
+    previous.update(current)
+    return tracked
+
+
+def track(path: Path, words: list[dict], reactions: list[float], duration: float,
+          debug: Path | None = None) -> dict:
+    import mediapipe as mp
+
+    vision = mp.tasks.vision
+    options = vision.FaceLandmarkerOptions(base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL)),
+                                           running_mode=vision.RunningMode.IMAGE, num_faces=1)
+    cap = cv2.VideoCapture(str(path))
+    detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.6)
+    mouth_patches: dict[int, np.ndarray] = {}
+    tracker = Tracker()
+    frames: list[dict[int, Face]] = []
+    indices = []
     try:
-        if not cap.isOpened():
-            raise ValueError(f"Could not open video for tracking: {clip_path}")
-        return _track_frames(cap, sample_fps)
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps:
+            raise ValueError(f"Cannot read {path}")
+        with vision.FaceLandmarker.create_from_options(options) as landmarker:
+            index = 0
+            while cap.grab():
+                if index == round(len(frames) * fps / HZ):
+                    ok, bgr = cap.retrieve()
+                    if not ok:
+                        raise ValueError(f"Cannot decode frame {index}")
+                    h, w = bgr.shape[:2]
+                    frames.append(measure_faces(bgr, detector, landmarker, tracker, len(frames), mouth_patches))
+                    indices.append(index)
+                index += 1
+
+        energy = rms(path)
+        shots, speakers = plan_shots(frames, winners(frames, energy, words), energy, reactions)
+        props: dict = {"segments": []}
+        # Use a detected face for the first frame even if the clip opens on B-roll.
+        first = next((i for i, faces in enumerate(frames) if faces), None)
+        opening = None
+        if first is not None and first > 0:
+            focus = shots[first][0]
+            opening = (focus,)
+            props["hookFrame"] = indices[first]
+        if debug:
+            debug.mkdir(parents=True, exist_ok=True)
+            for stale in debug.glob(f"{path.stem}-*.png"):
+                stale.unlink()
+        runs = []
+        start = 0
+        for shot, group in groupby(shots):
+            end = start + sum(1 for _ in group)
+            runs.append((start, end, shot, start / HZ, min(duration, end / HZ)))
+            start = end
+        if runs:
+            start, end, shot, t, _ = runs[-1]
+            runs[-1] = (start, end, shot, t, duration)
+        if opening and first is not None:
+            start, end, shot, _, finish = runs[0]
+            hook_end = min(1 / fps, finish)
+            runs[0] = (start, end, shot, hook_end, finish)
+            runs.insert(0, (first, first + 1, opening, 0., hook_end))
+        last_positions: dict[int, Face] = {}
+        for number, (start, end, shot, begin, finish) in enumerate(runs):
+            if finish <= begin:
+                continue
+            layout = ("wide", "single", "split")[len(shot)]
+            segment = {"start": begin, "end": finish, "layout": layout}
+            points = []
+            for i in range(start, end):
+                last_positions.update(frames[i])
+                point = {"t": i / HZ}
+                for identity, prefix in zip(shot, ("crop",) if len(shot) == 1 else ("top", "bottom")):
+                    face = last_positions.get(identity) if identity is not None else None
+                    for axis in ("x", "y"):
+                        key = prefix + axis.upper()
+                        target = getattr(face, axis) if face else .5
+                        previous = points[-1][key] if points else target
+                        value = target if abs(target - previous) > .035 else previous + .4 * (target - previous)
+                        point[key] = round(value, 5)
+                points.append(point)
+            if shot:
+                segment.update({k: v for k, v in points[0].items() if k != "t"})
+                segment["positions"] = points
+            props["segments"].append(segment)
+            if debug:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, indices[start])
+                ok, frame = cap.read()
+                if not ok:
+                    raise ValueError("Cannot decode debug frame")
+                for identity, f in frames[start].items():
+                    a = int((f.x - f.width / 2) * w), int((f.y - f.height / 2) * h)
+                    b = int((f.x + f.width / 2) * w), int((f.y + f.height / 2) * h)
+                    color = (0, 240, 80) if identity in shot else (0, 190, 255)
+                    cv2.rectangle(frame, a, b, color, 3)
+                    cv2.putText(frame, str(identity), a, cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+                cv2.putText(frame, f"{layout}  speaker={speakers[start]}  shot={shot}", (12, 36),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+                if not cv2.imwrite(str(debug / f"{path.stem}-{number:05}.png"), frame):
+                    raise OSError("Cannot write debug frame")
+        return props
     finally:
         cap.release()
-
-
-def _track_frames(cap: cv2.VideoCapture, sample_fps: float) -> list[dict]:
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    step = max(1, round(fps / sample_fps))
-    # Detect on a downscaled frame for speed
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    scale = 640 / W
-    dw, dh = 640, int(H * scale)
-    det = cv2.FaceDetectorYN.create(str(MODEL_PATH), "", (dw, dh), score_threshold=0.7)
-
-    raw: list[tuple[float, float | None]] = []
-    target = challenger = None
-    since = 0.0
-    i = 0
-    while True:
-        ok = cap.grab()
-        if not ok:
-            break
-        if i % step == 0:
-            ok, frame = cap.retrieve()
-            if not ok:
-                raise ValueError(f"Could not decode frame {i} for tracking")
-            small = cv2.resize(frame, (dw, dh))
-            _, faces = det.detect(small)
-            x = None
-            if faces is not None and len(faces):
-                # Use face area as the dominance signal. Hold a challenger for a full second.
-                f = max(faces, key=lambda f: f[2] * f[3])
-                centers = [(face[0] + face[2] / 2) / dw for face in faces]
-                dominant = (f[0] + f[2] / 2) / dw
-                if target is None or abs(dominant - target) < 0.10:
-                    target, challenger = dominant, None
-                else:
-                    nearest = min(centers, key=lambda cx: abs(cx - target))
-                    if abs(nearest - target) < 0.10:
-                        target = nearest
-                    if challenger is None or abs(dominant - challenger) >= 0.10:
-                        since = i / fps
-                    challenger = dominant
-                    if i / fps - since > 1:
-                        target, challenger = dominant, None
-                x = target
-            else:
-                challenger = None
-            raw.append((i / fps, x))
-        i += 1
-    return _smooth(raw)
-
-
-def _smooth(raw: list[tuple[float, float | None]], deadzone: float = 0.06) -> list[dict]:
-    if not raw or all(x is None for _, x in raw):
-        return [{"t": 0.0, "x": 0.5}]
-
-    ts = np.array([t for t, _ in raw])
-    xs = np.array([np.nan if x is None else x for _, x in raw], dtype=float)
-    # fill gaps (face turned away / occluded) with nearest known value
-    idx = np.arange(len(xs))
-    good = ~np.isnan(xs)
-    xs = np.interp(idx, idx[good], xs[good])
-    # median filter kills single-frame detection jumps
-    k = 5
-    padded = np.pad(xs, k // 2, mode="edge")
-    xs = np.array([np.median(padded[j:j + k]) for j in range(len(xs))])
-
-    # "camera operator" behaviour: hold still, only move when subject leaves the deadzone,
-    # then ease toward them. Avoids the nauseating constant-drift look.
-    target = xs[0]
-    cam = xs[0]
-    out = []
-    for t, x in zip(ts, xs):
-        if abs(x - target) > deadzone:
-            target = x
-        cam += (target - cam) * 0.35
-        out.append({"t": round(float(t), 3), "x": round(float(cam), 4)})
-    return out

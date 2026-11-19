@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,6 +44,7 @@ def main() -> None:
     ap.add_argument("--max", type=int, default=45, help="max clip length (s)")
     ap.add_argument("--captions", choices=["roman", "native", "english"], default="roman")
     ap.add_argument("--lang", help="Whisper language code, e.g. hi or en")
+    ap.add_argument("--debug-frames", action="store_true", help="write annotated layout previews")
     ap.add_argument("--no-jumpcuts", action="store_true")
     ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
     ap.add_argument("--music", type=Path)
@@ -83,7 +85,7 @@ def main() -> None:
             ap.error("--lang must be a lowercase Whisper language code")
         language, mixed = args.lang, False
     else:
-        detection = work / "language-votes.json"
+        detection = work / "language-decision.json"
         if not detection.exists():
             ensure_audio()
         language, mixed = transcribe.resolve_language(audio, detection)
@@ -101,7 +103,7 @@ def main() -> None:
 
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
-    settings = [3, language, mixed, count, args.min, args.max, args.model, args.instructions]
+    settings = [4, language, mixed, count, args.min, args.max, args.model, args.instructions]
     cached = json.loads(picks_file.read_text()) if picks_file.exists() and not args.reselect else {}
     if isinstance(cached, dict) and cached.get("settings") == settings:
         clips = cached["clips"]
@@ -124,68 +126,72 @@ def main() -> None:
     public_job = RENDER_DIR / "public" / "jobs" / job
     public_job.mkdir(parents=True, exist_ok=True)
 
-    music_src = None
-    if args.music:
-        music_name = "music" + args.music.suffix
-        shutil.copyfile(args.music, public_job / music_name)
-        music_src = f"jobs/{job}/{music_name}"
+    with tempfile.TemporaryDirectory(dir=public_job) as run:
+        run_dir = Path(run)
+        music_src = None
+        if args.music:
+            music_name = "music" + args.music.suffix
+            shutil.copyfile(args.music, run_dir / music_name)
+            music_src = f"jobs/{job}/{run_dir.name}/{music_name}"
 
-    for i, c in enumerate(clips, 1):
-        name = f"{i:02d}-{slug(c['title'])}"
-        log(f"clip {i}/{len(clips)}: {c['title']}")
-        cut_path = public_job / f"{name}.mp4"
-        silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
-        spans, original = edit_words(words, c["start"], c["end"], silence,
-                                     english=language == "en" and not mixed)
-        media.cut_edits(src, spans, cut_path)
+        for i, c in enumerate(clips, 1):
+            name = f"{i:02d}-{slug(c['title'])}"
+            log(f"clip {i}/{len(clips)}: {c['title']}")
+            cut_path = run_dir / f"{name}.mp4"
+            silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
+            spans, original = edit_words(words, c["start"], c["end"], silence,
+                                         english=language == "en" and not mixed)
+            media.cut_edits(src, spans, cut_path)
 
-        vertical_source = info["height"] >= info["width"]
-        crop = [{"t": 0.0, "x": 0.5}] if vertical_source else reframe.track(cut_path)
-        log(f"  tracked subject ({len(crop)} keyframes)")
+            clip_words = localize(original, args.captions, work)
+            emphasis = {token(e) for e in c["emphasis"]}
+            moments = list(c.get("emoji_moments", []))
+            for source_word, label in zip(original, clip_words, strict=True):
+                key = token(source_word["text"])
+                label["marked"] = key in emphasis
+                for moment in moments:
+                    if token(moment["word"]) == key:
+                        label["emoji"] = moment["emoji"]
+                        moments.remove(moment)
+                        break
+            total_frames = 0
+            reaction_times = []
+            cut_frames = []
+            for lo, hi in spans:
+                if total_frames:
+                    cut_frames.append(total_frames)
+                for moment in c.get("reaction_moments", []):
+                    if lo <= moment * FPS < hi:
+                        reaction_times.append((total_frames - lo) / FPS + moment)
+                total_frames += hi - lo
+            framing = reframe.track(cut_path, original, reaction_times, total_frames / FPS,
+                                    work / "debug" if args.debug_frames else None)
+            props = {
+                "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
+                "srcWidth": info["width"],
+                "srcHeight": info["height"],
+                "durationSec": total_frames / FPS,
+                "cutFrames": cut_frames,
+                "style": args.style,
+                "musicSrc": music_src,
+                **framing,
+                "words": clip_words,
+                "hook": c["hook"],
+                "emphasis": [e.lower() for e in c["emphasis"]],
+            }
+            props_path = work / f"{name}.props.json"
+            run_props = run_dir / props_path.name
+            run_props.write_text(json.dumps(props))
+            shutil.copyfile(run_props, props_path)
 
-        clip_words = localize(original, args.captions, work)
-        emphasis = {token(e) for e in c["emphasis"]}
-        moments = list(c.get("emoji_moments", []))
-        for source_word, label in zip(original, clip_words, strict=True):
-            key = token(source_word["text"])
-            label["marked"] = key in emphasis
-            for moment in moments:
-                if token(moment["word"]) == key:
-                    label["emoji"] = moment["emoji"]
-                    moments.remove(moment)
-                    break
-        total_frames = 0
-        cut_frames = []
-        for lo, hi in spans:
-            if total_frames:
-                cut_frames.append(total_frames)
-            total_frames += hi - lo
-        props = {
-            "videoSrc": f"jobs/{job}/{name}.mp4",
-            "srcWidth": info["width"],
-            "srcHeight": info["height"],
-            "durationSec": total_frames / FPS,
-            "cutFrames": cut_frames,
-            "style": args.style,
-            "musicSrc": music_src,
-            "crop": crop,
-            "words": clip_words,
-            "hook": c["hook"],
-            "emphasis": [e.lower() for e in c["emphasis"]],
-        }
-        props_path = work / f"{name}.props.json"
-        props_path.write_text(json.dumps(props))
-
-        out = out_dir / f"{name}.mp4"
-        log("  rendering...")
-        subprocess.run(
-            ["npx", "remotion", "render", "src/index.ts", "Clip", str(out),
-             f"--props={props_path}", "--log=error", "--concurrency=50%"],
-            cwd=RENDER_DIR, check=True,
-        )
-        log(f"  ✓ {out}")
-
-    shutil.rmtree(public_job, ignore_errors=True)
+            out = out_dir / f"{name}.mp4"
+            log("  rendering...")
+            subprocess.run(
+                ["npx", "remotion", "render", "src/index.ts", "Clip", str(out),
+                 f"--props={run_props}", "--log=error", "--concurrency=50%"],
+                cwd=RENDER_DIR, check=True,
+            )
+            log(f"  ✓ {out}")
     log(f"done → {out_dir}")
     subprocess.run(["open", str(out_dir)])
 

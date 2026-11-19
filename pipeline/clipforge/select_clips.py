@@ -25,10 +25,11 @@ SCHEMA = {
                                      "items": {"type": "object", "properties": {
                                          "word": {"type": "string"}, "emoji": {"type": "string"}},
                                          "required": ["word", "emoji"]}},
+                    "reaction_moments": {"type": "array", "items": {"type": "number"}},
                     "score": {"type": "integer", "minimum": 1, "maximum": 100},
                     "reason": {"type": "string"},
                 },
-                "required": ["start", "end", "title", "hook", "emphasis", "emoji_moments", "score", "reason"],
+                "required": ["start", "end", "title", "hook", "emphasis", "emoji_moments", "reaction_moments", "score", "reason"],
             },
         }
     },
@@ -49,6 +50,8 @@ Rules for a great clip:
 - Start at the beginning of a sentence; end at the end of a sentence.
 - Prefer laughter, punchlines in comedy, controversy, and strong reactions.
 - Clips must not overlap. Mark the 2-4 strongest beats with one literal source word and one emoji each.
+- In reaction_moments give absolute source timestamps in seconds for punchlines or laughter
+  where a listener reaction would fit. Return an empty array if there are none.
 {language_guidance}
 {preference}
 
