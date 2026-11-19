@@ -196,7 +196,8 @@ function displayTitle(name: string) {
     .replace(/^[\w-]{11}_(?=.)/, id => /[\d_-]/.test(id.slice(0, -1)) ? '' : id)
     .replace(/(?:[_ -]\d{3})?[_ -]+(?:\d{3,4}p(?:\d{2})?|[48]k)$/i, '')
     .replace(/\s*\[[\w-]{11}\]$/, '')
-    .replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/(\p{L})[-_](s|t|re|ve|ll|d|m)(?=[_\W]|$)/giu, "$1'$2")
+    .replace(/[_-]+/g, ' ').replace(/^\s*NEW\s+/i, '').replace(/\s+/g, ' ').trim()
   return title || 'Untitled video'
 }
 

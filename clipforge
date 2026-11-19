@@ -22,7 +22,17 @@ running() {
   [[ "$args" == *"uvicorn clipforge.server:app"* && "$args" == *"--app-dir $root/pipeline"* ]]
 }
 
+build_web() (
+  cd "$root/web"
+  if [[ ! -f dist/index.html ]] || [[ -n "$(find src public index.html vite.config.ts package*.json tsconfig*.json -newer dist/index.html -print -quit)" ]]; then
+    npm run build
+  fi
+)
+
 case "$command" in
+  clean|install-autostart|uninstall-autostart)
+    exec "$python" -m clipforge.ops "$command"
+    ;;
   run)
     shift
     exec "$python" -m clipforge.cli "$@"
@@ -32,8 +42,16 @@ case "$command" in
     mkdir -p "$root/work"
     pwfile="$root/work/share-password"
     [[ -s "$pwfile" ]] || echo "clips123" > "$pwfile"
-    if running && [[ -z "${CLIPFORGE_PASSWORD:-}" ]]; then "$0" stop >/dev/null; fi
-    CLIPFORGE_USER=clips CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
+    if [[ "${CLIPFORGE_LAUNCHD:-0}" == 1 ]]; then
+      if running; then echo "A ClipForge server is already running." >&2; exit 1; fi
+      build_web
+      CLIPFORGE_PASSWORD=$(cat "$pwfile")
+      [[ -n "$CLIPFORGE_PASSWORD" ]] || exit 1
+      export CLIPFORGE_USER=clips CLIPFORGE_PASSWORD
+    else
+      if running && [[ -z "${CLIPFORGE_PASSWORD:-}" ]]; then "$0" stop >/dev/null; fi
+      CLIPFORGE_USER=clips CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
+    fi
     tunnel_log="$root/work/tunnel.log"
     : > "$tunnel_log"
     public=""
@@ -66,18 +84,24 @@ case "$command" in
         sleep .2
       done
     fi
-    if [[ -z "$public" ]]; then tail -n 8 "$tunnel_log" >&2; "$0" stop >/dev/null; exit 1; fi
+    if [[ -z "$public" ]]; then
+      tail -n 8 "$tunnel_log" >&2
+      [[ "${CLIPFORGE_LAUNCHD:-0}" == 1 ]] || "$0" stop >/dev/null
+      exit 1
+    fi
     echo "Share link: $public"
+    if [[ "${CLIPFORGE_LAUNCHD:-0}" == 1 ]]; then
+      # launchd owns the actual server PID and restarts the sharing session if it exits.
+      echo "$$" > "$pidfile"
+      exec "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port 7860
+    fi
     echo "Username:   clips"
     echo "Password:   $(cat "$pwfile")"
     echo "Stop sharing: ./clipforge stop"
     ;;
   start)
     mkdir -p "$root/work"
-    cd "$root/web"
-    if [[ ! -f dist/index.html ]] || [[ -n "$(find src public index.html vite.config.ts package*.json tsconfig*.json -newer dist/index.html -print -quit)" ]]; then
-      npm run build
-    fi
+    build_web
     if running; then
       echo "ClipForge is running at $url (PID $pid)"
     else
@@ -128,7 +152,7 @@ case "$command" in
     exec tail -n 60 -f "$logfile"
     ;;
   *)
-    echo "Usage: ./clipforge {start|stop|status|logs|run <video-or-url> [options]}" >&2
+    echo "Usage: ./clipforge {start|share|stop|status|logs|clean|install-autostart|uninstall-autostart|run <video-or-url> [options]}" >&2
     exit 2
     ;;
 esac

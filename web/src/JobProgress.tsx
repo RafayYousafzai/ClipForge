@@ -47,14 +47,20 @@ function sourceLanguage(event?: EventLine) {
   catch { return event.language }
 }
 
+function reactionCount(events: EventLine[]) {
+  const count = events.find(e => e.laugh_count != null)?.laugh_count
+  const duration = events.find(e => e.duration != null)?.duration
+  return count != null && duration != null && count * 20 <= duration ? count : undefined
+}
+
 export function JobSummary({ job }: { job: Detail }) {
   const end = job.progress[job.progress.length - 1]?.at
   const language = sourceLanguage(job.progress.find(e => e.language))
-  const reactions = job.progress.find(e => e.laugh_count != null)?.laugh_count
+  const reactions = reactionCount(job.progress)
   const facts = [
     `${job.clips.length} ${job.clips.length === 1 ? 'clip' : 'clips'}`,
     end != null && formatDuration(elapsedTime(job, end)), language,
-    reactions != null && reactions <= 300 && `${reactions} ${reactions === 1 ? 'reaction' : 'reactions'}`,
+    reactions != null && `${reactions} ${reactions === 1 ? 'reaction' : 'reactions'}`,
   ]
   return <p className="summary-facts" aria-label="Job summary">{facts.filter(Boolean).join(' · ')}</p>
 }
@@ -113,7 +119,7 @@ export function Timeline({ job, children }: { job: Detail; children: ReactNode }
   })
   const duration = events.find(e => e.duration !== undefined)?.duration
   const language = events.find(e => e.language)
-  const laughs = events.find(e => e.laugh_count != null)?.laugh_count
+  const laughs = reactionCount(events)
   const content = job.content ?? events.find(e => e.content)?.content
   const count = job.selected?.length ?? job.suggested?.count
   const estimates = [undefined, duration && duration / 40, 150, undefined, count && 15 * count, count && 90 * count]

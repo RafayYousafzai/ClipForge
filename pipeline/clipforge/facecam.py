@@ -269,25 +269,25 @@ def refine(face: Box, gray: np.ndarray) -> Box:
 
 def action_crop(samples: list[Sample], box: Box | None) -> dict:
     points = []
-    focus = .5
+    run_side = 0
+    run_start = 0.
     central = []
     for sample in samples:
         motion = outside_motion(sample, box)
         # Follow the most active vertical strip, ignoring tiny shifts and static frames.
         weights = np.array([np.sum(b, dtype=float) for b in np.array_split(
             np.where(motion > 8, motion, 0), min(9, motion.shape[1]), axis=1)])
+        side = 0
         if weights.sum() > .15 * motion.size:
-            # Third-person games keep the player near the centre; side motion (traffic,
-            # scenery, HUD) must not drag the crop off the character. Only drift a little
-            # toward strongly dominant action, and never far from centre.
-            target = .5
-            if weights.max() > 2.5 * weights.mean():
-                target = (int(weights.argmax()) + .5) / len(weights)
-            target = min(.6, max(.4, .5 + .5 * (target - .5)))
-            if abs(target - focus) > .06:
-                focus += .2 * (target - focus)
+            peak_x = (int(weights.argmax()) + .5) / len(weights)
+            if weights.max() > 2.5 * weights.mean() and abs(peak_x - .5) > .12:
+                side = 1 if peak_x > .5 else -1
             third = len(weights) // 3
             central.append(weights[third:len(weights) - third].sum() / weights.sum())
+        if side != run_side:
+            run_start, run_side = sample.time, side
+        # Require a full second on the same side, then ease in over another second.
+        focus = .5 + side * .08 * min(1., max(0., sample.time - run_start - 1.))
         points.append({"t": sample.time, "cropX": round(focus, 5)})
     return {"positions": points, "fit": "crop" if central and median(central) >= .65 else "contain"}
 

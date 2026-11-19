@@ -332,6 +332,30 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/jobs/{queued}").json()["status"], "removed")
         self.assertEqual(self.client.get(f"/api/jobs/{queued}").status_code, 404)
 
+    def test_restart_partial_upload_retries_from_acknowledged_offset(self) -> None:
+        other = self.root / "resuming"
+        with TestClient(create_app(other)) as first:
+            job_id = first.post("/api/uploads", json={"name": "capture.mov", "size": 5}).json()["id"]
+            url = f"/api/uploads/{job_id}"
+            first.put(url + "?offset=0", content=b"abc").raise_for_status()
+        with TestClient(create_app(other)) as resumed:
+            self.assertEqual(resumed.get(url).json()["status"], "interrupted")
+            self.assertEqual(resumed.post(f"/api/jobs/{job_id}/retry").json()["status"], "uploading")
+            self.assertEqual(resumed.get(url).json()["received"], 3)
+            resumed.put(url + "?offset=3", content=b"de").raise_for_status()
+            self.await_process_count(1)
+            self.assertEqual((other / "input/uploads" / job_id / "capture.mov").read_bytes(), b"abcde")
+            self.processes[0].finish()
+
+    def test_disk_guard_for_both_upload_apis(self) -> None:
+        with patch("clipforge.server.shutil.disk_usage") as usage:
+            usage.return_value.free = 4_999_999_999
+            for result in (self.client.post("/api/uploads", json={"name": "a.mov", "size": 1}),
+                           self.client.post("/api/jobs", files={"file": ("a.mov", b"a")})):
+                self.assertEqual(result.status_code, 507)
+                self.assertIn("5 GB", result.json()["detail"])
+        self.assertEqual(self.client.get("/api/jobs").json(), [])
+
     def test_restart_resumes_queue_and_keeps_history(self) -> None:
         other = self.root / "restart"
         (other / "work").mkdir(parents=True)

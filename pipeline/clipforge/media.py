@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -32,6 +33,15 @@ def probe(path: Path) -> dict:
     title = data["format"].get("tags", {}).get("title", "")
     return {"width": w, "height": h, "fps": fps, "duration": float(duration), "title": title,
             "has_audio": any(s["codec_type"] == "audio" for s in data["streams"])}
+
+
+def write_poster(src: Path, target: Path, seconds: float) -> None:
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        frame = Path(tmp) / "poster.jpg"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(seconds), "-i", str(src),
+                        "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=-2:640",
+                        "-q:v", "3", str(frame)], check=True)
+        frame.replace(target)
 
 
 def extract_audio(src: Path, dst: Path) -> Path:

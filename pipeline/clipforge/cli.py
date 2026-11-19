@@ -10,13 +10,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from . import facecam, hype, media, moments, reframe, signals, transcribe
 from .captions import localize
 from .edit import FPS, edit_words, insert_replay, token
 from .moments import VIBES
+from .ops import workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +57,44 @@ class Progress:
                 stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}) + "\n")
 
 
+def byte_size(value: int) -> str:
+    for unit, size in (("GB", 10**9), ("MB", 10**6), ("KB", 1000)):
+        if value >= size:
+            return f"{value / size:.1f} {unit}"
+    return f"{value} B"
+
+
+def download_events(lines: Iterable[str], progress: Progress) -> None:
+    estimate = 0
+    streams: dict[str, int] = {}
+    for line in lines:
+        total_line = re.fullmatch(r"CF_TOTAL (\d+)", line.strip())
+        if total_line:
+            estimate = int(total_line[1])
+            continue
+        match = re.fullmatch(r"CF_BYTES (\S+) (\d+) (\d+|NA) (\d+|NA)", line.strip())
+        if not match:
+            print(line, end="", flush=True)
+            continue
+        stream, received, total, eta = match.groups()
+        streams[stream] = int(received)
+        done = sum(streams.values())
+        expected = max(estimate, done - int(received) + int(total)) if total != "NA" else estimate
+        parts = ["Downloading"]
+        details: dict[str, int] = {}
+        if expected:
+            pct = min(100, done * 100 // expected)
+            parts[0] += f" {pct}%"
+            details["download_pct"] = pct
+        parts.append(byte_size(done) + (f" / {byte_size(expected)}" if expected else ""))
+        if eta != "NA":
+            seconds = int(eta)
+            details["eta"] = seconds
+            parts.append(f"{(seconds + 59) // 60} min left" if seconds >= 60 else f"{seconds} sec left")
+        progress.emit("download", max(progress.pct, details.get("download_pct", 0) // 10),
+                      " · ".join(parts), **details)
+
+
 def download(url: str, progress: Progress | None = None) -> Path:
     directory = ROOT / "input"
     directory.mkdir(exist_ok=True)
@@ -70,15 +109,13 @@ def download(url: str, progress: Progress | None = None) -> Path:
             ]
             if progress and progress.path:
                 command.extend(["--newline", "--progress", "--progress-delta", "2",
-                                "--progress-template", "download:ETA %(progress.eta)s"])
-                with subprocess.Popen([*command, "--", url], stdout=subprocess.PIPE, text=True) as proc:
+                                "--no-simulate", "--print", "before_dl:CF_TOTAL %(filesize,filesize_approx)d",
+                                "--progress-template", "download:CF_BYTES %(info.format_id)s %(progress.downloaded_bytes)d "
+                                "%(progress.total_bytes,progress.total_bytes_estimate)d %(progress.eta)d"])
+                with subprocess.Popen([*command, "--", url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors="replace") as proc:
                     assert proc.stdout is not None
-                    for line in proc.stdout:
-                        match = re.fullmatch(r"ETA (\d+)", line.strip())
-                        if match:
-                            progress.emit("download", 0, "Downloading source video", eta=int(match[1]))
-                        else:
-                            print(line, end="", flush=True)
+                    download_events(proc.stdout, progress)
                     if proc.wait():
                         raise RuntimeError(f"Video download failed (exit {proc.returncode}).")
             else:
@@ -97,6 +134,7 @@ def main() -> None:
                     help="insert a half-speed replay at the strongest gaming peak")
     ap.add_argument("--vibe", choices=VIBES, default="auto")
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
+    ap.add_argument("--poster-dir", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
     ap.add_argument("-n", "--num-clips", default="auto", metavar="auto|N")
     ap.add_argument("--min", type=int, default=20, help="lower clip length target (s)")
@@ -125,7 +163,8 @@ def main() -> None:
 
     progress = Progress(args.progress_file)
     try:
-        run(args, progress)
+        with workspace_lock(WORK_DIR):
+            run(args, progress)
     except Exception as exc:
         message = str(exc) or type(exc).__name__
         progress.emit("error", progress.pct, message)
@@ -282,15 +321,22 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
                 args.model, args.instructions, args.vibe, args.editor_model, content, key]
     # The source-level baseline can seed a new web job after another job has paged or searched.
     baseline = work / "initial_clips.json"
+    selection_key = hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:20]
+    archive = work / f"initial-{selection_key}.json"
     cached = {}
     if not args.reselect:
         if args.selection_file and args.selection_file.is_file():
             snapshot = json.loads(args.selection_file.read_text())
-            if snapshot.get("source_id") == work.name and snapshot.get("settings") == settings:
+            if isinstance(snapshot, dict) and snapshot.get("source_id") == work.name and snapshot.get("settings") == settings:
                 cached = snapshot
-        fallback = baseline if args.selection_file and baseline.is_file() else picks_file
-        if not cached and fallback.is_file():
-            cached = json.loads(fallback.read_text())
+        fallbacks = (archive, baseline, picks_file) if args.selection_file else (picks_file, archive, baseline)
+        for path in fallbacks:
+            if cached or not path.is_file():
+                continue
+            snapshot = json.loads(path.read_text())
+            if isinstance(snapshot, dict) and snapshot.get("settings") == settings:
+                cached = snapshot
+                break
     moment_map = read_map(work, cache, args.selection_file or picks_file, map_key)
     target = args.selection_file or picks_file
     targets = {target}
@@ -334,7 +380,8 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
                 if len(shortlist) == moments.POOL_SIZE:
                     break
         reviewed = review_clips(shortlist, words, reactions, args.editor_model, args.cold_open,
-                                args.min, args.max, polishing, gaming=gaming, peaks=data["peaks"])
+                                args.min, args.max, polishing, gaming=gaming, peaks=data["peaks"],
+                                cache=work / "editor" / map_key)
         pool = prepare_clips(reviewed, words, info["duration"], moments.POOL_SIZE if count else None,
                              reactions, max_len=args.max, cap=moments.POOL_SIZE, gaming=gaming)
         hype.annotate(pool, data)
@@ -345,7 +392,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
                      "clips": [], "reserve": pool}
         moments.reveal_page(selection)
         suggested["count"] = min(suggested["count"], len(selection["clips"]))
-        targets.update((baseline, picks_file))
+        targets.update((archive, baseline, picks_file))
     for snapshot in targets:
         moments.save_json(snapshot, selection)
     if moment_map is not None:
@@ -470,7 +517,7 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
              and not any(moments.overlaps(p, old) for old in excluded)]
     reviewed = review_clips(picks, excerpt, reactions, args.editor_model, cold_open, lo, hi,
                             lambda i, n: progress.emit("select", 34 + 5 * i // n, f"Polishing moment {i}/{n}"),
-                            gaming=gaming, peaks=peaks)
+                            gaming=gaming, peaks=peaks, cache=work / "editor" / (key or cache.parent.name))
     additions = prepare_clips(reviewed, words, duration, None, reactions,
                               max_len=hi, excluded=excluded, within=ranked, gaming=gaming)
     if data:
@@ -553,6 +600,23 @@ def layout_props(path: Path, info: dict, duration: float, words: list[dict], rea
     return props
 
 
+def bundle_run(remotion: str, scratch: Path, run_dir: Path) -> str:
+    # Bundle only this run's public assets. Later cuts appear through the same directory link.
+    public = scratch / "public"
+    job_dir = public / "jobs" / run_dir.parent.name
+    job_dir.mkdir(parents=True)
+    (job_dir / run_dir.name).symlink_to(run_dir)
+    for name in ("fonts", "sfx"):
+        (public / name).symlink_to(RENDER_DIR / "public" / name)
+    bundle = scratch / "bundle"
+    # A non-TTY also prevents the CLI from prompting to add this temporary bundle to .gitignore.
+    result = subprocess.run([remotion, "bundle", "src/index.ts", f"--public-dir={public}", f"--out-dir={bundle}"],
+                            cwd=RENDER_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode:
+        raise RuntimeError(f"Remotion bundle failed: {result.stdout.strip()}")
+    return str(bundle)
+
+
 def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, work: Path,
            clips: list[dict], indices: list[int], words: list[dict], language: str, mixed: bool,
            content: str) -> None:
@@ -562,8 +626,10 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
     public_job = RENDER_DIR / "public" / "jobs" / job
     public_job.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=public_job) as run:
+    remotion = str(RENDER_DIR / "node_modules/.bin/remotion")
+    with tempfile.TemporaryDirectory(dir=public_job) as run, tempfile.TemporaryDirectory(dir=work) as scratch:
         run_dir = Path(run)
+        entry = bundle_run(remotion, Path(scratch), run_dir) if len(indices) > 1 else "src/index.ts"
         music_src = None
         if args.music:
             music_name = "music" + args.music.suffix
@@ -609,6 +675,9 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             media.cut_edits(src, spans, cut_path, slow_index)
             cut_info = media.probe(cut_path)
 
+            poster = (args.poster_dir or out_dir) / f"{rank:02d}.poster.jpg"
+            media.write_poster(cut_path, poster, cut_info["duration"] / 2)
+
             clip_words = localize(original, args.captions, work) if original else []
             emphasis = {token(e) for e in c["emphasis"]}
             moments = list(c.get("emoji_moments", []))
@@ -644,7 +713,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             clip_step("track", 0.25, "Tracking faces for clip")
             edit_id = hashlib.sha256(json.dumps([spans, slow_index]).encode()).hexdigest()[:20]
             framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
-                                   content, args.format, work / f"facecam-v1-{edit_id}.json",
+                                   content, args.format, work / f"facecam-v2-{edit_id}.json",
                                    work / "debug" if args.debug_frames else None)
             if c["hook"]:
                 opening = framing.get("hookFrame", 0)
@@ -676,15 +745,17 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             out = out_dir / f"{name}.mp4"
             clip_step("render", 0.45, "Rendering clip", clip_pct=0)
             log("  rendering...")
+            render_start = time.monotonic()
             with tempfile.TemporaryDirectory(dir=out_dir) as pending:
                 movie = Path(pending) / out.name
                 render_movie(
-                    [str(RENDER_DIR / "node_modules/.bin/remotion"), "render", "src/index.ts", "Clip", str(movie),
-                     f"--props={run_props}", "--concurrency=50%"],
+                    [remotion, "render", entry, "Clip", str(movie), f"--props={run_props}",
+                     "--concurrency=75%", "--codec=h264", "--hardware-acceleration=if-possible",
+                     "--image-format=jpeg", "--video-bitrate=12M"],
                     lambda pct: clip_step("render", 0.45 + 0.55 * pct / 100, "Rendering clip", clip_pct=pct),
                 )
                 movie.replace(out)
-            log(f"  ✓ {out}")
+            log(f"  ✓ {out} (rendered in {time.monotonic() - render_start:.1f}s)")
             result = {key: c[key] for key in ("title", "hook", "score", "reason")}
             clip_step("render", 1, "Finished clip", clip_pct=100, result={**result, "filename": out.name})
     log(f"done → {out_dir}")

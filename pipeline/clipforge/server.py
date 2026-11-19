@@ -8,7 +8,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -26,8 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, Json, StrictInt
 
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
-from .media import download_path
+from .media import download_path, write_poster
 from .moments import VIBES
+from .ops import workspace_lock
 
 ROOT = Path(__file__).resolve().parents[2]
 LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
@@ -105,6 +105,8 @@ class JobQueue:
                     target = Path(job["source"])
                     if target.is_file() and target.stat().st_size == job["upload"]["size"]:
                         self.queue_upload(job)
+                    else:
+                        job.update(status="interrupted", error="The server stopped during upload. Retry to resume.")
             self.expire_uploads()
             self.save()
         self.worker.start()
@@ -304,7 +306,15 @@ class JobQueue:
             job = self.get(job_id)
             if job["status"] != "interrupted":
                 raise HTTPException(409, "Only interrupted jobs can be retried.")
-            if job.get("selected"):
+            upload = job.get("upload")
+            if upload and upload["received"] < upload["size"]:
+                target = Path(job["source"])
+                part = target.with_name(target.name + ".part")
+                part.parent.mkdir(parents=True, exist_ok=True)
+                part.touch(exist_ok=True)
+                upload["received"] = min(upload["received"], part.stat().st_size)
+                job.update(status="uploading", last_chunk=time.time(), error=None)
+            elif job.get("selected"):
                 self.queue_render(job, job["selected"])
             else:
                 if not job.get("more"):
@@ -351,7 +361,8 @@ class JobQueue:
                         job.update(status="done", error=None)
                         self.finish(job)
                         continue
-                    command.extend(["--only", ",".join(map(str, pending))])
+                    command.extend(["--only", ",".join(map(str, pending)),
+                                    "--poster-dir", str(self.root / "output" / job_id)])
                     job["attempt"] = job.get("attempt", 0) + 1
                     job.setdefault("attempt_variants", {})[str(job["attempt"])] = variant
                     progress_file = run / f"render-{job['attempt']}.jsonl"
@@ -573,7 +584,12 @@ def create_app(root: Path = ROOT) -> FastAPI:
     def status() -> dict:
         return {"pid": os.getpid()}
 
+    def require_upload_space() -> None:
+        if shutil.disk_usage(root / "input" if (root / "input").is_dir() else root).free < 5_000_000_000:
+            raise HTTPException(507, "Less than 5 GB of disk space is free. Free up space before uploading.")
+
     def create_upload(data: UploadRequest, chat: UploadFile | None = None) -> dict:
+        require_upload_space()
         if data.vibe not in VIBES:
             raise HTTPException(422, "Unknown vibe.")
         name = video_name(data.name)
@@ -631,6 +647,8 @@ def create_app(root: Path = ROOT) -> FastAPI:
         url = url.strip()
         if bool(file) == bool(url):
             raise HTTPException(422, "Choose one video file or one link.")
+        if file or chat:
+            require_upload_space()
         if vibe not in VIBES:
             raise HTTPException(422, "Unknown vibe.")
         if url:
@@ -751,14 +769,11 @@ def create_app(root: Path = ROOT) -> FastAPI:
         if moment is None:
             raise HTTPException(404, "Clip unavailable.")
         midpoint = (moment["start"] + moment["end"]) / 2
-        with tempfile.TemporaryDirectory(dir=directory) as pending:
-            frame = Path(pending) / "poster.jpg"
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(midpoint), "-i", str(path),
-                            "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=-2:640",
-                            "-q:v", "3", str(frame)], check=True)
-            if not frame.is_file():
-                raise HTTPException(404, "Poster unavailable.")
-            frame.replace(target)
+        try:
+            with workspace_lock(root / "work"):
+                write_poster(path, target, midpoint)
+        except FileNotFoundError:
+            raise HTTPException(404, "Poster unavailable.")
         return FileResponse(target)
 
     @app.delete("/api/jobs/{job_id}")

@@ -5,6 +5,7 @@ import {
   staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
+import {chunkWords} from './timeline';
 import {gamingView} from './Gaming';
 import {soundCues} from './sound';
 import type {ClipProps, Segment, Word} from './types';
@@ -18,21 +19,6 @@ font.load().then((loaded) => {
 }).catch(cancelRender);
 
 const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
-
-function chunkWords(words: Word[]): Word[][] {
-  const chunks: Word[][] = [];
-  for (const word of words) {
-    const group = chunks.at(-1);
-    const last = group?.at(-1);
-    if (!group || !last || group.length === 3 || /[.,!?;:…]["'”’)]*$/.test(last.text)
-        || word.start - last.end > 0.35) {
-      chunks.push([word]);
-    } else {
-      group.push(word);
-    }
-  }
-  return chunks;
-}
 
 const normalize = (text: string) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 
@@ -195,9 +181,9 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
     {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
-    <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
+    {!(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
       preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
-      isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>
+      isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>}
     {visible && <div ref={card} style={{
       position: 'absolute', top: hookY ?? 0, left: '50%', transform: 'translate(-50%, -50%)',
       boxSizing: 'border-box', width: 'max-content', maxWidth: '80%', textAlign: 'center',
@@ -214,7 +200,7 @@ export function Clip(props: ClipProps) {
   const {words, segments, musicSrc, emphasis} = props;
   const {fps, durationInFrames} = useVideoConfig();
   const frame = useCurrentFrame();
-  const chunks = useMemo(() => chunkWords(words), [words]);
+  const chunks = useMemo(() => chunkWords(words, props.cutFrames ?? [], fps), [words, props.cutFrames, fps]);
   const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
   // Each pipeline segment begins a new layout or tracked subject, even for single-to-single cuts.
   const transitions = useMemo(() => [...new Set((segments ?? []).slice(1)

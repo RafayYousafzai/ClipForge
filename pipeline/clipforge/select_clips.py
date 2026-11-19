@@ -1,13 +1,16 @@
 """Ask Claude (via the local Claude Code CLI, headless) to pick the best moments."""
+import hashlib
 import json
 import math
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from pathlib import Path
+
 from .edit import FPS
 from .moments import (GAMING_VIBES, PAGE_SIZE, POOL_SIZE, TALK_VIBES, map_request, overlaps,
-                      scored_sections, section_schema, sections)
+                      save_json, scored_sections, section_schema, sections)
 from .signals import Reaction
 from .transcribe import to_timed_lines
 
@@ -205,7 +208,7 @@ def gaming_windows(duration: float) -> list[tuple[float, float]]:
 def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reaction],
                  model: str, cold_open: bool, min_len: int, max_len: int,
                  on_progress: Callable[[int, int], None] | None = None, *, gaming: bool = False,
-                 peaks: list[dict] | None = None) -> list[dict]:
+                 peaks: list[dict] | None = None, cache: Path | None = None) -> list[dict]:
     number = {"type": "number"}
     bounds = {"start": number, "end": number}
     properties = {**bounds, "keep": {"type": "boolean"}, "boundary_reason": {"type": "string", "minLength": 1}}
@@ -217,7 +220,16 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
                           "of a complete 1.5–2.5s payoff line within the tightened story. Otherwise return null.")
     schema = {"type": "object", "properties": properties, "required": list(properties)}
 
+    if cache:
+        settings = json.dumps([model, cold_open, min_len, max_len, gaming])
+        cache = cache / hashlib.sha256(settings.encode()).hexdigest()[:16]
+        cache.mkdir(parents=True, exist_ok=True)
+
     def review(pick: dict) -> dict | None:
+        path = cache / f"{float(pick['start'])}_{float(pick['end'])}.json" if cache else None
+        if path and path.is_file():
+            decision = json.loads(path.read_text())
+            return {**pick, **decision} if decision else None
         lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
         context = [w for w in words if lo <= w["start"] < hi]
         guidance = ("Keep the action buildup, including non-verbal gameplay. End right after the reaction. "
@@ -237,6 +249,8 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
                     raise ValueError("Missing boundary reason")
                 if edit["keep"] is False:
                     print(f"{pick['title']} rejected, boundary_reason: {reason}", flush=True)
+                    if path:
+                        save_json(path, {})
                     return None
                 if edit["keep"] is not True or not lo <= edit["start"] < edit["end"] <= hi:
                     raise ValueError("Invalid editor response")
@@ -244,7 +258,10 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
                 if teaser is not None and not edit["start"] <= teaser["start"] < teaser["end"] <= edit["end"]:
                     raise ValueError("Invalid teaser interval")
                 print(f"{pick['title']} [{edit['start']:g}–{edit['end']:g}s] boundary_reason: {reason}", flush=True)
-                return {**pick, "boundary_reason": reason, "start": edit["start"], "end": edit["end"], "teaser": teaser}
+                decision = {"boundary_reason": reason, "start": edit["start"], "end": edit["end"], "teaser": teaser}
+                if path:
+                    save_json(path, decision)
+                return {**pick, **decision}
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 if attempt:
                     reason = "Editor unavailable. Kept the original selection boundaries."

@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from clipforge import cli
+from clipforge import cli, ops
 
 
 class WebPipelineTest(unittest.TestCase):
@@ -95,6 +95,7 @@ class WebPipelineTest(unittest.TestCase):
         audio = self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
         self.enterContext(patch.object(cli.signals, "detect_reactions", return_value=[]))
         self.enterContext(patch.object(cli.media, "cut_edits"))
+        poster = self.enterContext(patch.object(cli.media, "write_poster"))
         self.enterContext(patch.object(cli.reframe, "track", return_value={}))
         def movie(command: list[str], on_progress: Callable[[int], None]) -> None:
             on_progress(50)
@@ -133,12 +134,58 @@ class WebPipelineTest(unittest.TestCase):
         self.assertEqual(lines[-3]["clip_pct"], 50)
         self.assertEqual(lines[-2]["clip"], 2)
         self.assertEqual([p.name for p in out.iterdir()], ["02-later.mp4"])
+        poster.assert_called_once()
+        self.assertEqual(poster.call_args.args[1], out.resolve() / "02.poster.jpg")
         self.assertEqual((out / lines[-2]["result"]["filename"]).read_bytes(), b"movie")
         self.assertEqual(lines[-1]["pct"], 100)
         self.assertEqual(json.loads((work / "clips.json").read_text())["meta"]["suggested"], suggestion)
         audio.assert_called_once()
         self.assertEqual(ask.call_count, 3)
         self.assertIn("User wants funny moments", ask.call_args_list[0].args[0])
+
+    def test_clean_skips_active_jobs_and_preserves_history_and_cli_outputs(self) -> None:
+        work = self.root / "work"
+        retained = "1" * 32
+        removed = "2" * 32
+        keep = ["work/job/en/words.json", f"output/{retained}/01.mp4", "output/cli-video/run/01.mp4"]
+        discard = ["work/job/audio.wav", "work/job/tmp1234abcd/file", f"output/{removed}/02.mp4",
+                   "render/public/jobs/source/clip.mp4", "input/tmp1234abcd/source.part"]
+        for name in keep + discard:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"data")
+        (work / "jobs.json").write_text(json.dumps([{"id": retained}]))
+        with ops.workspace_lock(work), self.assertRaises(RuntimeError):
+            ops.clean(self.root)
+        with redirect_stdout(StringIO()) as report:
+            ops.clean(self.root)
+        self.assertIn("Freed", report.getvalue())
+        self.assertTrue(all((self.root / name).is_file() for name in keep))
+        self.assertFalse(any((self.root / name).exists() for name in discard))
+
+    def test_polished_boundaries_survive_retries_and_keep_new_candidate_metadata(self) -> None:
+        pick = {"start": 1, "end": 5, "title": "First"}
+        with patch("clipforge.select_clips.ask_claude") as ask:
+            ask.return_value = {"start": 2, "end": 4, "keep": True, "boundary_reason": "Complete thought."}
+            def review(picks: list[dict]) -> list[dict]:
+                return cli.review_clips(picks, [], [], "sonnet", False, 1, 5, cache=self.root)
+            self.assertEqual(review([pick])[0]["start"], 2)
+            ask.return_value = {"keep": False, "boundary_reason": "No payoff."}
+            updated = {**pick, "title": "Re-ranked"}
+            rejected = {**pick, "start": 3}
+            self.assertEqual([p["title"] for p in review([updated, rejected])], ["Re-ranked"])
+            self.assertEqual(review([rejected]), [])
+            self.assertEqual(ask.call_count, 2)
+
+    def test_download_events_include_bytes_percent_and_eta(self) -> None:
+        events = self.root / "download.jsonl"
+        cli.download_events(["CF_TOTAL 2600000000", "CF_BYTES video 1170000000 2500000000 180",
+                             "CF_BYTES video 2500000000 2500000000 NA",
+                             "CF_BYTES audio 50000000 100000000 3"], cli.Progress(events))
+        records = [json.loads(line) for line in events.read_text().splitlines()]
+        self.assertEqual(records[0]["message"], "Downloading 45% · 1.2 GB / 2.6 GB · 3 min left")
+        self.assertEqual([r["pct"] for r in records], [4, 9, 9])
+        self.assertEqual(records[-1]["download_pct"], 98)
 
     def test_remotion_frame_progress(self) -> None:
         report = Mock()
