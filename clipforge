@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")" && pwd)"
+python="$root/pipeline/.venv/bin/python"
+pidfile="$root/work/server.pid"
+logfile="$root/work/server.log"
+url="http://127.0.0.1:7860"
+command="${1:-}"
+
+serving() {
+  [[ "$(curl -fs --max-time 1 "$url/api/status")" == "{\"pid\":$pid}" ]]
+}
+
+running() {
+  [[ -f "$pidfile" ]] || return 1
+  read -r pid < "$pidfile" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  serving && return 0
+  local args
+  args=$(ps -p "$pid" -o command=) || return 1
+  [[ "$args" == *"uvicorn clipforge.server:app"* && "$args" == *"--app-dir $root/pipeline"* ]]
+}
+
+case "$command" in
+  run)
+    shift
+    exec "$python" -m clipforge.cli "$@"
+    ;;
+  start)
+    mkdir -p "$root/work"
+    cd "$root/web"
+    if [[ ! -f dist/index.html ]] || [[ -n "$(find src public index.html vite.config.ts package*.json tsconfig*.json -newer dist/index.html -print -quit)" ]]; then
+      npm run build
+    fi
+    if running; then
+      echo "ClipForge is running at $url (PID $pid)"
+    else
+      cd "$root"
+      nohup "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port 7860 >> "$logfile" 2>&1 < /dev/null &
+      pid=$!
+      ready=false
+      for ((i=0; i<100; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        if serving; then
+          ready=true
+          break
+        fi
+        sleep .1
+      done
+      if [[ "$ready" != true ]]; then
+        kill "$pid" 2>/dev/null || true
+        tail -n 12 "$logfile" >&2
+        exit 1
+      fi
+      echo "$pid" > "$pidfile"
+      echo "ClipForge is running at $url (PID $pid)"
+    fi
+    open "$url" || echo "Open $url in your browser."
+    ;;
+  stop)
+    if running; then
+      kill "$pid"
+      for ((i=0; i<100; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep .1
+      done
+      if kill -0 "$pid" 2>/dev/null; then echo "ClipForge is still stopping (PID $pid)." >&2; exit 1; fi
+    fi
+    rm -f "$pidfile"
+    echo "ClipForge is stopped."
+    ;;
+  status)
+    if running; then echo "ClipForge is running at $url (PID $pid)"; else echo "ClipForge is stopped."; fi
+    ;;
+  logs)
+    if [[ ! -f "$logfile" ]]; then echo "No server log yet."; exit 0; fi
+    exec tail -n 60 -f "$logfile"
+    ;;
+  *)
+    echo "Usage: ./clipforge {start|stop|status|logs|run <video-or-url> [options]}" >&2
+    exit 2
+    ;;
+esac

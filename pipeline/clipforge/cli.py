@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,7 +14,7 @@ from pathlib import Path
 from . import media, reframe, signals, transcribe
 from .captions import localize
 from .edit import FPS, edit_words, token
-from .select_clips import prepare_clips, review_clips, select_clips
+from .select_clips import VIBES, prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
@@ -36,9 +38,44 @@ def file_id(p: Path) -> str:
     return h.hexdigest()[:12]
 
 
+class Progress:
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.pct = 0
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+
+    def emit(self, stage: str, pct: int, message: str, **details: object) -> None:
+        self.pct = pct
+        if self.path:
+            with self.path.open("a") as stream:
+                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, **details}) + "\n")
+
+
+def download(url: str) -> Path:
+    directory = ROOT / "input"
+    directory.mkdir(exist_ok=True)
+    key = hashlib.sha256(url.encode()).hexdigest()[:20]
+    target = directory / f"url-{key}.mp4"
+    if not target.is_file():
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            subprocess.run([
+                sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--playlist-items", "1",
+                "-f", "bv[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]",
+                "--merge-output-format", "mp4", "--remux-video", "mp4",
+                "-o", str(Path(tmp) / "source.%(ext)s"), "--", url,
+            ], check=True)
+            (Path(tmp) / "source.mp4").replace(target)
+    return target
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("video", type=Path)
+    ap.add_argument("video", help="local video or HTTP(S) link")
+    ap.add_argument("--vibe", choices=VIBES, default="auto")
+    ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
+    ap.add_argument("--out-dir", type=Path, help="write finished MP4s directly to this directory")
     ap.add_argument("-n", "--num-clips", default="auto", metavar="auto|N")
     ap.add_argument("--min", type=int, default=20, help="min clip length (s)")
     ap.add_argument("--max", type=int, default=45, help="max clip length (s)")
@@ -55,16 +92,28 @@ def main() -> None:
     ap.add_argument("--select-only", action="store_true", help="stop after picking clips")
     args = ap.parse_args()
 
-    src = args.video.resolve()
-    if not src.is_file():
-        ap.error(f"Video file does not exist: {src}")
+    progress = Progress(args.progress_file)
+    try:
+        run(args, progress)
+    except Exception as exc:
+        message = str(exc) or type(exc).__name__
+        progress.emit("error", progress.pct, message)
+        ap.exit(1, f"ClipForge: {message}\n")
+
+
+def run(args: argparse.Namespace, progress: Progress) -> None:
     if args.num_clips != "auto" and not re.fullmatch(r"[1-9][0-9]*", args.num_clips):
-        ap.error("-n must be auto or a positive integer")
+        raise ValueError("-n must be auto or a positive integer")
     count = None if args.num_clips == "auto" else int(args.num_clips)
     if args.music and not args.music.is_file():
-        ap.error(f"Music file does not exist: {args.music}")
+        raise ValueError(f"Music file does not exist: {args.music}")
     if not 0 < args.min <= args.max:
-        ap.error("Require -n >= 1 and 0 < --min <= --max")
+        raise ValueError("Require 0 < --min <= --max")
+    remote = args.video.lower().startswith(("http://", "https://"))
+    progress.emit("download", 0, "Downloading source video" if remote else "Opening local video")
+    src = download(args.video) if remote else Path(args.video).resolve()
+    if not src.is_file():
+        raise ValueError(f"Video file does not exist: {src}")
     job = f"{slug(src.stem)}-{file_id(src)}"
     work = WORK_DIR / job
     work.mkdir(parents=True, exist_ok=True)
@@ -72,6 +121,7 @@ def main() -> None:
     log(f"job {job}: {info['width']}x{info['height']} @ {info['fps']:.2f}fps, {info['duration'] / 60:.1f} min")
 
     # 1. Transcribe (cached)
+    progress.emit("transcribe", 10, "Preparing the transcript")
     log("transcribing (local Whisper)...")
     audio = work / "audio.wav"
 
@@ -83,7 +133,7 @@ def main() -> None:
 
     if args.lang:
         if not re.fullmatch("[a-z]{2,3}", args.lang):
-            ap.error("--lang must be a lowercase Whisper language code")
+            raise ValueError("--lang must be a lowercase Whisper language code")
         language, mixed = args.lang, False
     else:
         detection = work / "language-decision.json"
@@ -91,6 +141,8 @@ def main() -> None:
             ensure_audio()
         language, mixed = transcribe.resolve_language(audio, detection)
     cache = work / language / "words.json"
+    if not args.lang and not cache.exists() and (work / "words.json").exists():
+        cache = work / "words.json"
     cache.parent.mkdir(exist_ok=True)
     if not cache.exists():
         ensure_audio()
@@ -100,34 +152,42 @@ def main() -> None:
 
     if not words:
         audio.unlink(missing_ok=True)
-        ap.exit(message="No speech detected. No clips to render.\n")
+        log("No speech detected. No clips to render.")
+        progress.emit("done", 100, "No speech detected")
+        return
 
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
-    settings = [5, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions]
+    progress.emit("select", 30, "Selecting moments")
+    settings = [6, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe]
     cached = json.loads(picks_file.read_text()) if picks_file.exists() and not args.reselect else {}
     if isinstance(cached, dict) and cached.get("settings") == settings:
         clips = cached["clips"]
+        suggested = cached["meta"]["suggested"]
     else:
         ensure_audio()
         reactions = signals.detect_reactions(audio, words)
         audio.unlink()
         log(f"asking Claude ({args.model}) to select moments...")
+        suggested = {}
         candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions,
-                                  hinglish=language == "hi" or mixed, reactions=reactions)
+                                  hinglish=language == "hi" or mixed, reactions=reactions,
+                                  vibe=args.vibe, suggested=suggested)
         reviewed = review_clips(candidates, words, reactions, args.model, args.cold_open, args.min, args.max)
         clips = prepare_clips(reviewed, words, info["duration"], count, reactions)
         pending = picks_file.with_suffix(".tmp")
-        pending.write_text(json.dumps({"settings": settings, "clips": clips}, indent=2))
+        pending.write_text(json.dumps({"settings": settings, "meta": {"suggested": suggested}, "clips": clips}, indent=2))
         pending.replace(picks_file)
     audio.unlink(missing_ok=True)
+    progress.emit("select", 40, f"Selected {len(clips)} clips", suggested=suggested)
     for i, c in enumerate(clips, 1):
         log(f"  #{i} [{c['score']}] {c['start']:.1f}-{c['end']:.1f}s  \"{c['hook']}\" — {c['reason']}")
     if args.select_only or not clips:
+        progress.emit("done", 100, f"Selected {len(clips)} clips")
         return
 
     # 3. Cut, reframe, render each clip
-    out_dir = OUT_DIR / job / time.strftime("%Y-%m-%d_%H-%M")
+    out_dir = args.out_dir.resolve() if args.out_dir else OUT_DIR / job / time.strftime("%Y-%m-%d_%H-%M")
     out_dir.mkdir(parents=True, exist_ok=True)
     public_job = RENDER_DIR / "public" / "jobs" / job
     public_job.mkdir(parents=True, exist_ok=True)
@@ -143,6 +203,12 @@ def main() -> None:
         for i, c in enumerate(clips, 1):
             name = f"{i:02d}-{slug(c['title'])}"
             log(f"clip {i}/{len(clips)}: {c['title']}")
+
+            def clip_step(stage: str, fraction: float, label: str, **details: object) -> None:
+                pct = 40 + int(59 * (i - 1 + fraction) / len(clips))
+                progress.emit(stage, pct, f"{label} {i}/{len(clips)}", clip=i, **details)
+
+            clip_step("cut", 0, "Cutting clip")
             cut_path = run_dir / f"{name}.mp4"
             silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
             spans, original = edit_words(words, c["start"], c["end"], silence,
@@ -177,6 +243,7 @@ def main() -> None:
                     if lo <= moment * FPS < hi:
                         reaction_times.append((total_frames - lo) / FPS + moment)
                 total_frames += hi - lo
+            clip_step("track", 0.25, "Tracking faces for clip")
             framing = reframe.track(cut_path, original, reaction_times, total_frames / FPS,
                                     work / "debug" if args.debug_frames else None)
             props = {
@@ -199,16 +266,29 @@ def main() -> None:
             shutil.copyfile(run_props, props_path)
 
             out = out_dir / f"{name}.mp4"
+            clip_step("render", 0.45, "Rendering clip")
             log("  rendering...")
-            subprocess.run(
-                ["npx", "remotion", "render", "src/index.ts", "Clip", str(out),
-                 f"--props={run_props}", "--log=error", "--concurrency=50%"],
-                cwd=RENDER_DIR, check=True,
-            )
+            with tempfile.TemporaryDirectory(dir=out_dir) as pending:
+                movie = Path(pending) / out.name
+                subprocess.run(
+                    ["npx", "remotion", "render", "src/index.ts", "Clip", str(movie),
+                     f"--props={run_props}", "--log=error", "--concurrency=50%"],
+                    cwd=RENDER_DIR, check=True,
+                )
+                movie.replace(out)
             log(f"  ✓ {out}")
+            result = {key: c[key] for key in ("title", "hook", "score", "reason")}
+            clip_step("render", 1, "Finished clip", result={**result, "filename": out.name})
     log(f"done → {out_dir}")
-    subprocess.run(["open", str(out_dir)])
+    progress.emit("done", 100, f"Finished {len(clips)} clips")
+    if not args.progress_file:
+        subprocess.run(["open", str(out_dir)])
 
 
 if __name__ == "__main__":
+    # Unwind temporary render/download directories when the web worker cancels us.
+    def terminate(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     main()

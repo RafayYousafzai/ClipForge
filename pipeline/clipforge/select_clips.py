@@ -7,9 +7,19 @@ from .edit import FPS
 from .signals import Reaction
 from .transcribe import to_timed_lines
 
+VIBES = ("auto", "funny", "emotional", "motivational", "philosophy",
+         "controversial", "educational", "storytelling")
+SUGGESTION = {
+    "type": "object", "required": ["count", "vibe", "why"],
+    "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 10},
+                   "vibe": {"type": "string", "enum": list(VIBES[1:])},
+                   "why": {"type": "string"}},
+}
+
 SCHEMA = {
     "type": "object",
     "properties": {
+        "suggested": SUGGESTION,
         "clips": {
             "type": "array",
             "items": {
@@ -35,7 +45,7 @@ SCHEMA = {
             },
         }
     },
-    "required": ["clips"],
+    "required": ["clips", "suggested"],
 }
 
 PROMPT = """You are a world-class short-form video editor (TikTok / Reels / Shorts).
@@ -57,7 +67,10 @@ Rules for a great clip:
 - In reaction_moments give absolute source timestamps in seconds for punchlines or laughter
   where a listener reaction would fit. Return an empty array if there are none.
 {language_guidance}
+{vibe_guidance}
 {preference}
+Independently recommend the ideal number of clips and strongest vibe for this material
+in suggested, and explain why in one short sentence.
 
 For each clip give: start, end (seconds, taken from the transcript timing), a short title,
 an on-screen hook (max 7 words, can rephrase for punch), 5-12 emphasis words that literally
@@ -139,7 +152,8 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
 
 def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                  model: str, instructions: str, *, hinglish: bool = False,
-                 reactions: list[Reaction] | None = None) -> list[dict]:
+                 reactions: list[Reaction] | None = None, vibe: str = "auto",
+                 suggested: dict | None = None) -> list[dict]:
     end = max(w["end"] for w in words)
     windows = [(words, 0, math.inf)]
     if end > 3600:
@@ -153,17 +167,33 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                 break
             start += width - overlap
     picks = []
+    recommendations = []
     for window, lo, hi in windows:
         if not window:
             continue
         prompt = PROMPT.format(count=f"the {n} best moments" if n else "all viable candidates",
                                min_len=min_len, max_len=max_len, transcript=marked_transcript(window, reactions or [], lo, hi),
+                               vibe_guidance=("Pick whatever moments are strongest." if vibe == "auto"
+                                              else f"User wants {vibe} moments."),
                                language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
                                                   if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
-        picks.extend(ask_claude(prompt, SCHEMA, model)["clips"])
+        result = ask_claude(prompt, SCHEMA, model)
+        picks.extend(result["clips"])
+        if suggested is not None:
+            recommendations.append(result["suggested"])
     if not picks:
         raise ValueError("Claude returned no clip candidates. Retry selection.")
+    if suggested is not None:
+        if len(recommendations) == 1:
+            suggested.update(recommendations[0])
+        else:
+            summary = [{"start": p["start"], "end": p["end"], "title": p["title"], "score": p["score"]}
+                       for p in picks]
+            prompt = ("Recommend one ideal count and vibe for this whole video. Account for "
+                      "overlapping candidates from adjacent windows. Give a one-sentence reason.\n"
+                      + json.dumps({"windows": recommendations, "candidates": summary}))
+            suggested.update(ask_claude(prompt, SUGGESTION, model))
     return picks
 
 
