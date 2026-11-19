@@ -10,31 +10,60 @@ def token(text: str) -> str:
     return "".join(c for c in text.casefold() if unicodedata.category(c)[0] in "LMN")
 
 
-def edit_words(words: list[dict], start: float, end: float) -> tuple[list[Span], list[dict]]:
-    spoken = sorted((w for w in words if start <= w["start"] < w["end"] <= end),
+def edit_words(words: list[dict], start: float, end: float, silence: list[tuple[float, float]],
+               *, english: bool) -> tuple[list[Span], list[dict]]:
+    spoken = sorted(({**w, "start": max(start, w["start"]), "end": min(end, w["end"])}
+                     for w in words if max(start, w["start"]) < min(end, w["end"])),
                     key=lambda w: w["start"])
+    pad = 0.15
+    candidates = list(silence)
     kept = []
-    previous = ""
+    for w in spoken:
+        a, b = w["start"], w["end"]
+        if english and token(w["text"]) in {"um", "umm", "uh", "uhh", "hmm", "hmmm"}:
+            # Require measured silence touching both word edges and clear of other words.
+            left = math.floor(a * FPS) / FPS - pad
+            right = math.ceil(b * FPS) / FPS + pad
+            before = any(max(start, lo) <= left and a <= hi for lo, hi in silence)
+            after = any(lo <= b and right <= min(end, hi) for lo, hi in silence)
+            isolated = not any(other is not w and other["start"] < right and other["end"] > left
+                               for other in spoken)
+            if before and after and isolated:
+                candidates.append((a, b))
+                continue
+        kept.append(w)
+
+    merged: list[tuple[float, float]] = []
+    for lo, hi in sorted(candidates):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = merged[-1][0], max(merged[-1][1], hi)
+        else:
+            merged.append((lo, hi))
+
     spans: list[Span] = []
-    previous_end = start
-    for i, w in enumerate(spoken):
-        key = token(w["text"])
-        repeated = key in {"matlab", "मतलब", "मतलव"} and previous in {"matlab", "मतलब", "मतलव"}
-        previous = key
-        if key not in {"um", "umm", "uh", "uhh", "hmm", "hmmm", "हम्म", "उम्म"} and not repeated:
-            kept.append(w)
-            # Pad into nearby silence, without crossing the adjacent word.
-            a, b = w["start"], w["end"]
-            next_start = spoken[i + 1]["start"] if i + 1 < len(spoken) else end
-            gap = a - previous_end
-            left = previous_end if gap <= 0.35 else a - 0.05
-            lo = math.floor(min(a, left) * FPS)
-            hi = math.ceil((b + min(0.075, max(0, next_start - b))) * FPS)
-            if spans and lo <= spans[-1][1]:
-                spans[-1] = spans[-1][0], max(spans[-1][1], hi)
-            else:
-                spans.append((lo, hi))
-        previous_end = w["end"]
+    cursor = math.floor(start * FPS)
+
+    def remove_gap(lo: float, hi: float) -> None:
+        nonlocal cursor
+        first, last = math.ceil((lo + pad) * FPS), math.floor((hi - pad) * FPS)
+        if last - first >= FPS * 0.5:
+            spans.append((cursor, first))
+            cursor = last
+
+    for lo, hi in merged:
+        lo, hi = max(lo, start), min(hi, end)
+        for w in kept:
+            if w["start"] >= hi:
+                break
+            if w["end"] > lo:
+                remove_gap(lo, w["start"])
+                lo = max(lo, w["end"])
+        remove_gap(lo, hi)
+    spans.append((cursor, math.ceil(end * FPS)))
+
+    # A short candidate may survive padding or the minimum cut length.
+    kept = [w for w in spoken if any(w["start"] < hi / FPS and w["end"] > lo / FPS
+                                     for lo, hi in spans)]
     mapped = []
     index = offset = 0
     for w in kept:

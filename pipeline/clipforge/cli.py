@@ -40,8 +40,10 @@ def main() -> None:
     ap.add_argument("video", type=Path)
     ap.add_argument("-n", "--num-clips", default="auto", metavar="auto|N")
     ap.add_argument("--min", type=int, default=20, help="min clip length (s)")
-    ap.add_argument("--max", type=int, default=60, help="max clip length (s)")
+    ap.add_argument("--max", type=int, default=45, help="max clip length (s)")
     ap.add_argument("--captions", choices=["roman", "native", "english"], default="roman")
+    ap.add_argument("--lang", help="Whisper language code, e.g. hi or en")
+    ap.add_argument("--no-jumpcuts", action="store_true")
     ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
     ap.add_argument("--music", type=Path)
     ap.add_argument("--instructions", default="")
@@ -69,11 +71,28 @@ def main() -> None:
     # 1. Transcribe (cached)
     log("transcribing (local Whisper)...")
     audio = work / "audio.wav"
-    if not (work / "words.json").exists() and not audio.exists():
-        pending_audio = work / "audio.pending.wav"
-        media.extract_audio(src, pending_audio)
-        pending_audio.replace(audio)
-    words = transcribe.transcribe(audio, work / "words.json")
+
+    def ensure_audio() -> None:
+        if not audio.exists():
+            pending_audio = work / "audio.pending.wav"
+            media.extract_audio(src, pending_audio)
+            pending_audio.replace(audio)
+
+    if args.lang:
+        if not re.fullmatch("[a-z]{2,3}", args.lang):
+            ap.error("--lang must be a lowercase Whisper language code")
+        language, mixed = args.lang, False
+    else:
+        detection = work / "language-votes.json"
+        if not detection.exists():
+            ensure_audio()
+        language, mixed = transcribe.resolve_language(audio, detection)
+    cache = work / language / "words.json"
+    cache.parent.mkdir(exist_ok=True)
+    if not cache.exists():
+        ensure_audio()
+    log(f"  language: {language}")
+    words = transcribe.transcribe(audio, cache, language)
     audio.unlink(missing_ok=True)
     log(f"  {len(words)} words")
 
@@ -82,13 +101,14 @@ def main() -> None:
 
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
-    settings = [2, count, args.min, args.max, args.model, args.instructions]
+    settings = [3, language, mixed, count, args.min, args.max, args.model, args.instructions]
     cached = json.loads(picks_file.read_text()) if picks_file.exists() and not args.reselect else {}
     if isinstance(cached, dict) and cached.get("settings") == settings:
         clips = cached["clips"]
     else:
         log(f"asking Claude ({args.model}) to select moments...")
-        candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions)
+        candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions,
+                                  hinglish=language == "hi" or mixed)
         clips = prepare_clips(candidates, words, info["duration"], count)
         pending = picks_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"settings": settings, "clips": clips}, indent=2))
@@ -114,10 +134,9 @@ def main() -> None:
         name = f"{i:02d}-{slug(c['title'])}"
         log(f"clip {i}/{len(clips)}: {c['title']}")
         cut_path = public_job / f"{name}.mp4"
-        spans, original = edit_words(words, c["start"], c["end"])
-        if not spans:
-            log("  skipping clip with no speech after filler removal")
-            continue
+        silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
+        spans, original = edit_words(words, c["start"], c["end"], silence,
+                                     english=language == "en" and not mixed)
         media.cut_edits(src, spans, cut_path)
 
         vertical_source = info["height"] >= info["width"]

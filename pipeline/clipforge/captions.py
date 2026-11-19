@@ -24,10 +24,13 @@ def localize(words: list[dict], mode: str, cache: Path) -> list[dict]:
                        "items": {"type": "string"}}}}
         prompt = (f"{instruction} Return one short label per source word in the same order. "
                   "Align meaning with each timed slot. Input words: " + json.dumps(texts, ensure_ascii=False))
-        labels = ask_claude(prompt, schema, "haiku")["labels"]
-        if len(labels) != len(words) or not all(isinstance(t, str) for t in labels):
-            raise ValueError("Caption label count or type does not match the transcript")
+        labels = ask_claude(prompt, schema, "haiku").get("labels")
+    if (not isinstance(labels, list) or len(labels) != len(words)
+            or not all(isinstance(t, str) and t.strip() for t in labels)):
+        return words
+    if not path.exists():
         pending = path.with_suffix(".tmp")
         pending.write_text(json.dumps(labels))
         pending.replace(path)
-    return [{**w, "text": label} for w, label in zip(words, labels, strict=True)]
+    return [{**w, "text": w["text"] if mode == "roman" and w["text"].isascii() else label}
+            for w, label in zip(words, labels, strict=True)]

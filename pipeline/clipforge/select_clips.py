@@ -49,6 +49,7 @@ Rules for a great clip:
 - Start at the beginning of a sentence; end at the end of a sentence.
 - Prefer laughter, punchlines in comedy, controversy, and strong reactions.
 - Clips must not overlap. Mark the 2-4 strongest beats with one literal source word and one emoji each.
+{language_guidance}
 {preference}
 
 For each clip give: start, end (seconds, taken from the transcript timing), a short title,
@@ -83,7 +84,7 @@ def ask_claude(prompt: str, schema: dict, model: str) -> dict:
 
 
 def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
-                 model: str, instructions: str) -> list[dict]:
+                 model: str, instructions: str, *, hinglish: bool = False) -> list[dict]:
     end = max(w["end"] for w in words)
     windows = [words]
     if end > 3600:
@@ -102,6 +103,8 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
             continue
         prompt = PROMPT.format(count=f"the {n} best moments" if n else "all viable candidates",
                                min_len=min_len, max_len=max_len, transcript=to_timed_lines(window),
+                               language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
+                                                  if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
         picks.extend(ask_claude(prompt, SCHEMA, model)["clips"])
     if not picks:

@@ -1,5 +1,6 @@
 """Thin ffmpeg/ffprobe helpers."""
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,24 @@ def extract_audio(src: Path, dst: Path) -> Path:
         check=True,
     )
     return dst
+
+
+def detect_silence(src: Path, start: float, end: float) -> list[tuple[float, float]]:
+    """Return measured silence in source seconds, analyzing just this clip."""
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-nostats", "-hide_banner", "-ss", str(start), "-t", str(end - start),
+         "-i", str(src), "-map", "0:a:0", "-af", "silencedetect=noise=-32dB:d=0.45",
+         "-f", "null", "-"], check=True, capture_output=True, text=True,
+    )
+    intervals = []
+    onset = None
+    for edge, value in re.findall(r"silence_(start|end): ([-+.0-9eE]+)", proc.stderr):
+        if edge == "start":
+            onset = max(start, start + float(value))
+        elif onset is not None:
+            intervals.append((onset, min(end, start + float(value))))
+            onset = None
+    return intervals
 
 
 def cut(src: Path, start: float, end: float, dst: Path) -> Path:
