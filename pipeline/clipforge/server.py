@@ -361,6 +361,8 @@ class JobQueue:
                     rank = event["clip"]
                     variant = event.get("variant", "")
                     path = f"{variant}/{result['filename']}" if variant else result["filename"]
+                    if not (self.root / "output" / job_id / path).is_file():
+                        continue  # replaced or deleted render
                     clips[(variant, rank)] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
                         "index": rank, "url": f"/media/{job_id}/{quote(path)}", "variant": variant,
                         "format": variant.split("-")[0] if variant else job["options"].get("format", "vertical")}
