@@ -283,6 +283,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
       <button className="text-button" onClick={newJob}>← New job</button>
       <div className="job-heading"><h1>{statusLabel[job.status]}<em>.</em></h1>
         <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p></div>
+      {done && job.notice && <p className="notice" role="status">{job.notice}</p>}
       {done && <div className="expiry-notice">{notice}
         <a className="compact-button" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>
       </div>}

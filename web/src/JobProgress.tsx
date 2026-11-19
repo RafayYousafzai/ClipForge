@@ -19,6 +19,7 @@ export type Detail = Job & {
   queued_at?: number
   clips: (Moment & { url: string; variant?: string; format?: string })[]
   options?: { format?: string; style?: string; captions?: string }
+  notice?: string
 }
 
 const stages = ['Download', 'Listen', 'Find', 'Pick', 'Edit', 'Render']

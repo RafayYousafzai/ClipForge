@@ -512,7 +512,16 @@ class JobQueue:
                 elif not rendering and last.get("stage") == "pick":
                     job.update(status="awaiting_choice", choice_at=time.time(), candidates=last["candidates"], suggested=last["suggested"])
                     job.update(content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
+                    job.pop("notice", None)
                     if more and last.get("added") == 0:
+                        source = Path(job.get("source", ""))
+                        length = ""
+                        try:
+                            length = f" This video is only {round(float(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(source)], capture_output=True, text=True, timeout=20).stdout))}s long and its best parts are already clips." if source.is_file() else ""
+                        except Exception:
+                            length = ""
+                        job["notice"] = ("No new moments found." + length +
+                                         " Try a different vibe, upload a longer video, or change Format/Language to re-make the clips you have.")
                         job["status"] = more["previous"]
                     if not more and options["clips"] != "auto":
                         top = job["candidates"][:int(options["clips"])]
