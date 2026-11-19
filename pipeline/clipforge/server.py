@@ -376,6 +376,13 @@ class JobQueue:
             if live:
                 if job["status"] in ("running", "rendering") and "queued_at" not in job:
                     self.stop_process()
+                finished = any("result" in e for e in self.progress(job_id))
+                if job["status"] == "rendering" and finished:
+                    # Cancelling an extra render keeps the job and its finished clips.
+                    job.update(status="done", error=None)
+                    job.pop("queued_at", None)
+                    self.save()
+                    return {"id": job_id, "status": "done"}
                 job["status"] = "cancelled"
                 self.save()
                 return {"id": job_id, "status": "cancelled"}
