@@ -566,6 +566,9 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             shutil.copyfile(args.music, run_dir / music_name)
             music_src = f"jobs/{job}/{run_dir.name}/{music_name}"
 
+        if args.captions == "english":
+            from .captions import english_text
+            english_text([clips[r - 1] for r in indices], work)
         for i, rank in enumerate(indices, 1):
             c = clips[rank - 1]
             name = f"{rank:02d}-{slug(c['title'])}"
