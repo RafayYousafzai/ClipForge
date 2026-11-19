@@ -29,3 +29,10 @@ write('bass-hit', .38, t => .85 * Math.exp(-12 * t) * Math.sin(tau * (50 * t + 2
 write('click', .045, t => .65 * Math.exp(-125 * t) * Math.sin(tau * 1160 * t));
 write('riser', 1, t => .5 * t ** 2 * Math.sin(tau * (160 * t + 290 * t ** 2))
   * (.75 + .25 * Math.sin(tau * 3 * t)));
+// Descending filtered noise with a short rising envelope and a soft release.
+let seed = 314159, noise = 0;
+write('rewind', .32, t => {
+  seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+  noise += (.8 - 2 * t) * (seed / 2 ** 31 - 1 - noise);
+  return noise * Math.sin(Math.PI * t / .32) ** 2;
+});

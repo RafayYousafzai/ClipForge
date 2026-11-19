@@ -131,7 +131,30 @@ class HighlightsTest(unittest.TestCase):
         self.assertEqual(len(calls), 20)
         self.assertEqual([p["start"] for p in picks], [windows[-1][0] + 10, 10])
 
-    def test_nonverbal_analysis_and_half_speed_render_timeline(self) -> None:
+    def test_replay_audio_crossfades_keep_the_edit_clock(self) -> None:
+        src = self.root / "tone.mp4"
+        out = self.root / "cut.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=30:d=5",
+                        "-f", "lavfi", "-i", "sine=f=200:r=48000:d=5", "-c:a", "aac", str(src)], check=True)
+        media.cut_edits(src, [(0, 90), (54, 90), (90, 150)], out, 1)
+        pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(out), "-map", "0:a:0",
+                                       "-f", "f32le", "-ar", "48000", "-ac", "1", "-"])
+        samples = np.frombuffer(pcm, dtype="<f4")
+
+        def level(t: float) -> float:
+            window = samples[round(t * 48000):round(t * 48000) + 480]
+            return float(np.sqrt(np.mean(window ** 2)))
+
+        normal = level(2.5)
+        self.assertAlmostEqual(level(4) / normal, .15, delta=.02)
+        for start, end, direction in [(2.88, 3, -1), (5, 5.12, 1)]:
+            levels = [level(t) / normal for t in np.linspace(start, end - .01, 5)]
+            self.assertTrue(all(direction * (b - a) > .10 for a, b in zip(levels, levels[1:])), levels)
+        self.assertAlmostEqual(level(5.14) / normal, 1, delta=.03)
+        self.assertAlmostEqual(media.probe(out)["duration"], 7, places=3)
+        self.assertAlmostEqual(len(samples) / 48000, 7, delta=.025)  # AAC packet padding
+
+    def test_nonverbal_analysis_and_replay_render_timeline(self) -> None:
         src = self.video("drawbox=color=white:t=fill:enable='between(t,10,10.5)'", 16)
         events = self.root / "events.jsonl"
         work = self.root / "work"
@@ -165,6 +188,7 @@ class HighlightsTest(unittest.TestCase):
                 self.assertAlmostEqual(info["duration"], expected, places=2)
                 self.assertEqual(props["durationSec"], expected)
                 self.assertEqual(props["hypeFrames"], [270])
+                self.assertEqual(props.get("replayFrames"), [285, 345] if replay == "--replays" else None)
                 Path(command[4]).touch()
             with patch.object(sys, "argv", [*args, "--only", "1", "--no-jumpcuts", replay, "--out-dir", str(out)]), \
                     patch.object(cli, "render_movie", side_effect=movie):
@@ -174,4 +198,4 @@ class HighlightsTest(unittest.TestCase):
             {"text": "before", "start": 1, "end": 2}, {"text": "peak", "start": 5, "end": 5.5},
             {"text": "after", "start": 8, "end": 9}], 14, True)
         self.assertEqual((spans[slow], [(w["start"], w["end"]) for w in words]),
-                         ((405, 435), [(1, 2), (5, 5.5), (6.5, 7.5), (10, 11)]))
+                         ((399, 435), [(1, 2), (5, 5.5), (10, 11)]))

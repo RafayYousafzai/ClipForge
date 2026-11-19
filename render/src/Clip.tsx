@@ -5,7 +5,7 @@ import {
   staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
-import {chunkWords} from './timeline';
+import {activeCaption, chunkWords} from './timeline';
 import {gamingView} from './Gaming';
 import {soundCues} from './sound';
 import type {ClipProps, Segment, Word} from './types';
@@ -29,7 +29,7 @@ type VisualProps = ClipProps & {
   chunks: Word[][];
   transitions: number[];
   keywords: Set<string>;
-  showHook?: boolean;
+  showOverlays?: boolean;
 };
 
 function hookCenter(preferred: number, half: number, height: number, faces: Band[], maxShift: number) {
@@ -40,11 +40,13 @@ function hookCenter(preferred: number, half: number, height: number, faces: Band
     .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))[0];
 }
 
-function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, words, hook, showHook = true,
-  cutFrames = [], hypeFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
+function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, words, hook, showOverlays = true,
+  replayFrames, cutFrames = [], hypeFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
+  const replaying = replayFrames && frame >= replayFrames[0] && frame < replayFrames[1];
+  const replayZoom = replaying ? interpolate(frame - replayFrames[0], [0, .22 * fps], [1, 1.12], clamp) : 1;
   const beats = useMemo(() => {
     const events = [0];
     const marked = words.filter(w => w.marked ?? keywords.has(normalize(w.text)));
@@ -136,8 +138,8 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     const w = srcWidth * scale, h = srcHeight * scale;
     faces = projectFaces(w, h, (width - w) / 2, (height - h) / 2, 0, height);
   }
-  const active = chunks.find(chunk => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
-  const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
+  const active = activeCaption(chunks, time);
+  const emojiWord = active?.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
   const switchIndex = transitions.filter(f => f <= frame).length - 1;
   const switchAge = frame - transitions[switchIndex];
   const strength = switchAge < 4 ? (4 - switchAge) / 4 : 0;
@@ -147,7 +149,7 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     faces = faces.map(([a, b]) => [(a - height / 2) * scale + height / 2, (b - height / 2) * scale + height / 2]);
   }
   const hookEnd = Math.min(2.5, durationInFrames / fps);
-  const visible = Boolean(hook && showHook && time < hookEnd);
+  const visible = Boolean(hook && showOverlays && time < hookEnd);
   const card = useRef<HTMLDivElement>(null);
   const [cardHeight, setCardHeight] = useState(0);
   useLayoutEffect(() => {
@@ -167,7 +169,7 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
 
   return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: family, fontWeight: 900}}>
     {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${blur * 6}px)`,
-      transform: game || landscape ? undefined : `scale(${1 + blur * .055})`}}>
+      transform: `scale(${replayZoom * (game || landscape ? 1 : 1 + blur * .055)})`}}>
       {game?.view}
       {layout === 'full' && <OffthreadVideo muted src={src} style={{width, height, objectFit: 'contain',
         transform: `scale(${1 + (zoom - 1) * .25})`}}/>}
@@ -179,9 +181,10 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
       {layout === 'split' && <div style={{position: 'absolute', top: height / 2 - 2, width, height: 4, background: 'white'}}/>}
     </AbsoluteFill>}
     <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
+    {replaying && <AbsoluteFill style={{background: 'radial-gradient(ellipse, transparent 45%, rgba(0,0,0,.24))'}}/>}
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
     {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
-    {!(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
+    {showOverlays && !replaying && !(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
       preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>}
     {visible && <div ref={card} style={{
@@ -206,15 +209,15 @@ export function Clip(props: ClipProps) {
   const transitions = useMemo(() => [...new Set((segments ?? []).slice(1)
     .map(s => Math.ceil(s.start * fps - 1e-7)))], [segments, fps]);
   const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec, transitions,
-    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks, props.hypeFrames),
-  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks, props.hypeFrames]);
+    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks, props.hypeFrames, props.replayFrames),
+  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks, props.hypeFrames, props.replayFrames]);
   const visual = <Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions}/>;
   const loopStart = Math.max(0, durationInFrames - Math.round(.4 * fps));
   return <AbsoluteFill>
     {visual}
     {durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
       opacity: interpolate(frame, [loopStart, durationInFrames - 1], [0, 1], clamp),
-    }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions} showHook={false}/></Freeze></AbsoluteFill>}
+    }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions} showOverlays={false}/></Freeze></AbsoluteFill>}
     {props.videoSrc && <Audio src={staticFile(props.videoSrc)}/>}
     {cues.map(cue => <Sequence key={cue.frame} from={cue.frame} durationInFrames={fps}>
       <Audio src={staticFile(`sfx/${cue.name}.wav`)} volume={cue.volume}/>

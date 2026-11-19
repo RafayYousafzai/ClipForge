@@ -87,35 +87,63 @@ def cut(src: Path, start: float, end: float, dst: Path) -> Path:
 
 def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path, slow_index: int | None = None) -> None:
     """Trim both streams on one 30fps clock. Seek once near the clip, even on long inputs."""
-    from .edit import FPS
+    from .edit import FPS, REPLAY_SPEED
 
     origin = min(start for start, _ in spans)
     last = max(end for _, end in spans)
     info = probe(src)
     audio = "[0:a]" if info.get("has_audio", True) else "anullsrc=r=48000:cl=stereo,"
-    filters = ["[0:v]fps=30[base]"]
     video_inputs = "".join(f"[vsrc{i}]" for i in range(len(spans)))
     audio_inputs = "".join(f"[asrc{i}]" for i in range(len(spans)))
-    filters.extend([f"[base]split={len(spans)}{video_inputs}",
-                    f"{audio}aresample=48000,asplit={len(spans)}{audio_inputs}"])
-    parts = []
+    filters = [f"[0:v]split={len(spans)}{video_inputs}",
+               f"{audio}aresample=48000,asplit={len(spans)}{audio_inputs}"]
+    samples_per_frame = 48000 // FPS
+    fade_samples = round(.12 * 48000)
+    # Index each crossfade by the incoming span. Short adjacent cuts cap its length.
+    overlap: dict[int, int] = {}
+    if slow_index is not None:
+        for neighbor in (slow_index - 1, slow_index + 1):
+            if 0 <= neighbor < len(spans):
+                lo, hi = spans[neighbor]
+                overlap[max(slow_index, neighbor)] = min(fade_samples, (hi - lo) * samples_per_frame)
+    audio_join = "[a0]"
     for i, (start, end) in enumerate(spans):
         a, b = start - origin, end - origin
-        video = f"[vsrc{i}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS"
-        audio_part = f"[asrc{i}]atrim=start_sample={a * 1600}:end_sample={b * 1600},asetpts=PTS-STARTPTS"
+        frames = b - a
+        first_sample = a * samples_per_frame
+        samples = frames * samples_per_frame
+        video = f"[vsrc{i}]fps={FPS},trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS"
+        audio_filter = ""
         if i == slow_index:
-            frames = 2 * (b - a)
-            video += f",setpts=2*PTS,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame={frames}"
-            audio_part += f",atempo=0.5,apad,atrim=end_sample={frames * 1600}"
+            frames = round(frames / REPLAY_SPEED)
+            # Supply lookahead for minterpolate right through the last source frame.
+            video = (f"[vsrc{i}]trim=start={a / FPS}:end={b / FPS},setpts=PTS-STARTPTS,"
+                     "tpad=stop_mode=clone:stop=2,"
+                     "minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+                     f"settb=AVTB,setpts=PTS/{REPLAY_SPEED},fps={FPS},tpad=stop_mode=clone:stop_duration=1,"
+                     f"trim=end_frame={frames}")
+            # Extra handles overlap the neighboring audio without shortening the edit.
+            # Play source ambience at native speed, ending at the original splice.
+            before, after = overlap.get(i, 0), overlap.get(i + 1, 0)
+            samples = frames * samples_per_frame + before + after
+            first_sample = max(0, b * samples_per_frame - frames * samples_per_frame - before)
+            audio_filter = ",lowpass=f=1200,volume=0.15"
+            if not after:
+                audio_filter += f",afade=t=out:ss={samples - fade_samples}:ns={fade_samples}"
+        audio_part = (f"[asrc{i}]atrim=start_sample={first_sample}:end_sample={first_sample + samples},"
+                      f"asetpts=PTS-STARTPTS,apad=whole_len={samples}{audio_filter}")
         filters.extend([f"{video}[v{i}]", f"{audio_part}[a{i}]"])
-        parts.append(f"[v{i}][a{i}]")
+        if i:
+            join = f"acrossfade=ns={overlap[i]}" if i in overlap else "concat=n=2:v=0:a=1"
+            filters.append(f"{audio_join}[a{i}]{join}[joined_audio{i}]")
+            audio_join = f"[joined_audio{i}]"
     enhance = info["height"] < 1080
     output = "[joined]" if enhance else "[v]"
-    filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=1{output}[a]")
+    filters.append("".join(f"[v{i}]" for i in range(len(spans))) + f"concat=n={len(spans)}:v=1:a=0{output}")
     if enhance:
         filters.append("[joined]scale=-2:1080:flags=lanczos,hqdn3d=1:1:2:2,unsharp=5:5:0.8[v]")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(origin / FPS),
                     "-t", str((last - origin + 2) / FPS), "-i", str(src),
-                    "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
+                    "-filter_complex", ";".join(filters), "-map", "[v]", "-map", audio_join,
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)], check=True)

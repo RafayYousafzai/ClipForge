@@ -37,7 +37,7 @@ class WebPipelineTest(unittest.TestCase):
         legacy.write_text("[]")
         (work / "language-decision.json").write_text('{"v":2,"language":"en","mixed":false}')
         whisper = Mock()
-        whisper.transcribe.return_value = {"segments": [{"words": [{"word": "GTA", "start": 0, "end": 1}]}]}
+        whisper.transcribe.return_value = {"segments": [{"words": [{"word": "GTA", "start": 0, "end": 1, "probability": .83}]}]}
         self.enterContext(patch.dict(sys.modules, mlx_whisper=whisper))
         self.enterContext(patch.object(cli.media, "probe", return_value={"duration": 10}))
         self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
@@ -56,6 +56,7 @@ class WebPipelineTest(unittest.TestCase):
         self.assertIn("GTA", options["initial_prompt"])
         snapshot = json.loads((work / "clips.json").read_text())
         self.assertEqual(json.loads((work / snapshot["words_file"]).read_text())[0]["text"], "GTA")
+        self.assertEqual(json.loads((work / snapshot["words_file"]).read_text())[0]["probability"], .83)
         self.assertEqual(legacy.read_text(), "[]")
 
     def test_download_reuses_mp4(self) -> None:
@@ -134,6 +135,9 @@ class WebPipelineTest(unittest.TestCase):
         self.assertEqual(lines[-3]["clip_pct"], 50)
         self.assertEqual(lines[-2]["clip"], 2)
         self.assertEqual([p.name for p in out.iterdir()], ["02-later.mp4"])
+        props = json.loads((work / "02-later.props.json").read_text())
+        self.assertEqual(props["words"], [])
+        self.assertEqual(props["hook"], pick["hook"])
         poster.assert_called_once()
         self.assertEqual(poster.call_args.args[1], out.resolve() / "02.poster.jpg")
         self.assertEqual((out / lines[-2]["result"]["filename"]).read_bytes(), b"movie")

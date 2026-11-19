@@ -101,7 +101,7 @@ class SegmentSamples(TextIOBase):
 
 def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str], None] | None = None,
                *, gaming: bool = False) -> list[dict]:
-    """Returns a flat list of words: {text, start, end}. Cached to disk."""
+    """Returns a flat list of words: {text, start, end, probability?}. Cached to disk."""
     if cache.exists():
         words = json.loads(cache.read_text())
         if on_sample and words:
@@ -120,7 +120,8 @@ def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str
         for w in seg.get("words", []):
             text = w["word"].strip()
             if text:
-                words.append({"text": text, "start": round(w["start"], 3), "end": round(w["end"], 3)})
+                words.append({"text": text, "start": round(w["start"], 3), "end": round(w["end"], 3),
+                              **({"probability": float(w["probability"])} if w.get("probability") is not None else {})})
     pending = cache.with_suffix(".tmp")
     pending.write_text(json.dumps(words))
     pending.replace(cache)

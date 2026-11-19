@@ -1,4 +1,5 @@
 import {interpolate, spring, useCurrentFrame, useVideoConfig} from 'remotion';
+import {hasCaptionText} from './timeline';
 import type {ClipProps, Word} from './types';
 
 const palettes = {
@@ -58,7 +59,7 @@ export function Captions({chunk = [], emoji, faces, style, family, preferredY, s
         {row.map(i => {
           const word = chunk[i];
           const age = frame - Math.ceil(word.start * fps);
-          const spoken = age >= 0 && frame < word.end * fps;
+          const spoken = age >= 0 && frame < word.end * fps && hasCaptionText(word.text);
           const scale = isMarked(word) ? interpolate(age, [0, 2, 5, 8], [.88, 1.16, .98, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})
             : .76 + .24 * bounce(Math.max(0, age));
           return <span key={i} style={{visibility: age < 0 ? 'hidden' : 'visible', flexShrink: 0, whiteSpace: 'pre',

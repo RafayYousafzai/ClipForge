@@ -14,8 +14,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from . import facecam, hype, media, moments, reframe, signals, transcribe
-from .captions import localize
-from .edit import FPS, edit_words, insert_replay, token
+from .captions import assess_words, localize, reliable_captions
+from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
 from .moments import VIBES
 from .ops import workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
@@ -131,7 +131,7 @@ def main() -> None:
     ap.add_argument("--content", choices=["auto", "talk", "gaming"], default="auto")
     ap.add_argument("--chat", type=Path, help="Twitch or YouTube chat replay JSON")
     ap.add_argument("--replays", action=argparse.BooleanOptionalAction, default=True,
-                    help="insert a half-speed replay at the strongest gaming peak")
+                    help="insert a slow-motion replay at the strongest gaming peak")
     ap.add_argument("--vibe", choices=VIBES, default="auto")
     ap.add_argument("--progress-file", type=Path, help="write JSON lines as the job runs")
     ap.add_argument("--poster-dir", type=Path, help=argparse.SUPPRESS)
@@ -639,6 +639,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
         if args.captions == "english":
             from .captions import english_text
             english_text([clips[r - 1] for r in indices], work)
+        assessed = assess_words(words)
         for i, rank in enumerate(indices, 1):
             c = clips[rank - 1]
             name = f"{rank:02d}-{slug(c['title'])}"
@@ -664,7 +665,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                         t = peak["time"]
                         silence = [(lo, hi) for a, b in silence for lo, hi in
                                    ((a, min(b, t - 1)), (max(a, t + 1), b)) if lo < hi]
-            spans, original = edit_words(words, c["start"], c["end"], silence,
+            spans, original = edit_words(assessed, c["start"], c["end"], silence,
                                          english=content == "talk" and language == "en" and not mixed,
                                          teaser=c.get("teaser"))
             peaks = c.get("hypePeaks", []) if content == "gaming" else []
@@ -678,24 +679,17 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             poster = (args.poster_dir or out_dir) / f"{rank:02d}.poster.jpg"
             media.write_poster(cut_path, poster, cut_info["duration"] / 2)
 
-            clip_words = localize(original, args.captions, work) if original else []
-            emphasis = {token(e) for e in c["emphasis"]}
-            moments = list(c.get("emoji_moments", []))
-            for source_word, label in zip(original, clip_words, strict=True):
-                key = token(source_word["text"])
-                label["marked"] = key in emphasis
-                for moment in moments:
-                    if token(moment["word"]) == key:
-                        label["emoji"] = moment["emoji"]
-                        moments.remove(moment)
-                        break
             total_frames = 0
             reaction_times = []
             cut_frames = []
             payoff_sec = None
             hype_frames = []
+            replay_frames = None
             for span_index, (lo, hi) in enumerate(spans):
-                stretch = 2 if span_index == slow_index else 1
+                stretch = 1 / REPLAY_SPEED if span_index == slow_index else 1
+                frames = round((hi - lo) * stretch)
+                if span_index == slow_index:
+                    replay_frames = [total_frames, total_frames + frames]
                 if stretch == 1 and (span_index or not c.get("teaser")):
                     hype_frames.extend(total_frames + int(p["time"] * FPS - lo) for p in peaks
                                        if lo <= p["time"] * FPS < hi)
@@ -709,7 +703,20 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 for moment in c.get("reaction_moments", []):
                     if lo <= moment * FPS < hi:
                         reaction_times.append((total_frames + (moment * FPS - lo) * stretch) / FPS)
-                total_frames += (hi - lo) * stretch
+                total_frames += frames
+            kept, decision = reliable_captions(original, cut_frames)
+            log(f"  {decision}")
+            clip_words = localize(kept, args.captions, work) if kept else []
+            emphasis = {token(e) for e in c["emphasis"]}
+            moments = list(c.get("emoji_moments", []))
+            for source_word, label in zip(kept, clip_words, strict=True):
+                key = token(source_word["text"])
+                label["marked"] = key in emphasis
+                for moment in moments:
+                    if token(moment["word"]) == key:
+                        label["emoji"] = moment["emoji"]
+                        moments.remove(moment)
+                        break
             clip_step("track", 0.25, "Tracking faces for clip")
             edit_id = hashlib.sha256(json.dumps([spans, slow_index]).encode()).hexdigest()[:20]
             framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
@@ -728,6 +735,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 "srcHeight": cut_info["height"],
                 "durationSec": total_frames / FPS,
                 "cutFrames": cut_frames,
+                **({"replayFrames": replay_frames} if replay_frames else {}),
                 "hypeFrames": sorted(hype_frames),
                 "style": args.style,
                 "musicSrc": music_src,

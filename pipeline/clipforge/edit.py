@@ -3,6 +3,8 @@ import math
 import unicodedata
 
 FPS = 30
+REPLAY_SPEED = 0.6
+REPLAY_SOURCE_FRAMES = round(1.2 * FPS)
 Span = tuple[int, int]
 
 
@@ -84,24 +86,26 @@ def edit_words(words: list[dict], start: float, end: float, silence: list[tuple[
 
 def insert_replay(spans: list[Span], words: list[dict], peak: float,
                   has_teaser: bool) -> tuple[list[Span], list[dict], int | None]:
-    """Repeat one source second at half speed after the peak, on the same frame clock as captions."""
+    """Insert one replay around the peak and leave its caption interval empty."""
     offset = 0
     frame = math.floor(peak * FPS)
     for i, (lo, hi) in enumerate(spans):
-        if (i or not has_teaser) and lo <= frame < hi and hi - lo >= FPS:
-            finish = min(hi, max(lo + FPS, frame + FPS // 2))
-            begin = finish - FPS
+        if (i or not has_teaser) and lo <= frame < hi and hi - lo >= REPLAY_SOURCE_FRAMES:
+            finish = min(hi, max(lo + REPLAY_SOURCE_FRAMES, frame + FPS // 2))
+            begin = finish - REPLAY_SOURCE_FRAMES
             before = spans[:i] + [(lo, finish)]
             after = ([(finish, hi)] if finish < hi else []) + spans[i+1:]
             stop = (offset + finish - lo) / FPS
             mapped = []
-            for start, end, speed, shift in ((0., stop, 1., 0.), (stop - 1, stop, .5, stop),
-                                              (stop, math.inf, 1., stop + 2)):
-                for w in words:
-                    a, b = max(start, w["start"]), min(end, w["end"])
-                    if a < b:
-                        mapped.append({**w, "start": round(shift + (a - start) / speed, 6),
-                                       "end": round(shift + (b - start) / speed, 6)})
+            duration = round(REPLAY_SOURCE_FRAMES / REPLAY_SPEED) / FPS
+            for w in words:
+                a, b = w["start"], w["end"]
+                # Keep a word crossing the splice on the side with more speech.
+                if a < stop and stop - a >= b - stop:
+                    mapped.append({**w, "end": min(b, stop)})
+                else:
+                    mapped.append({**w, "start": round(max(a, stop) + duration, 6),
+                                   "end": round(b + duration, 6)})
             return before + [(begin, finish)] + after, mapped, len(before)
         offset += hi - lo
     return spans, words, None

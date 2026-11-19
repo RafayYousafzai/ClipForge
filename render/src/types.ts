@@ -1,4 +1,4 @@
-export type Word = {text: string; start: number; end: number; marked?: boolean; emoji?: string};
+export type Word = {text: string; start: number; end: number; probability?: number; chunkStart?: boolean; marked?: boolean; emoji?: string};
 
 type Position = {cropX?: number; cropY?: number; topX?: number; topY?: number; bottomX?: number; bottomY?: number; cropHeight?: number; topHeight?: number; bottomHeight?: number};
 export type Box = [number, number, number, number];
@@ -28,6 +28,7 @@ export type ClipProps = {
   words: Word[];
   hook: string;
   emphasis: string[];
+  replayFrames?: [number, number]; // Output frames, exclusive end.
   hypeFrames?: number[];
   cutFrames?: number[];
   style?: 'bold' | 'clean' | 'neon';

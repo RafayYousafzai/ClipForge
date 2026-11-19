@@ -140,14 +140,14 @@ class GamingLayoutTest(unittest.TestCase):
                         "--bundle", "--platform=node", f"--outfile={test}"], cwd=renderer, check=True)
         subprocess.run(["node", "--test", str(test)], check=True)
 
-    def test_word_repeated_by_replay_has_distinct_caption_intervals(self) -> None:
+    def test_replay_does_not_repeat_captions(self) -> None:
         spans, mapped, slow_index = cli.insert_replay([(118 * 30, 156 * 30)], [
             {"text": "first", "start": 4.16, "end": 4.28},
             {"text": "went", "start": 4.28, "end": 6.0}], 123.5, False)
         self.assertEqual(slow_index, 1)
         self.assertEqual(spans[0][1] - spans[0][0], 180)
         self.assertEqual([(w["start"], w["end"]) for w in mapped if w["text"] == "went"],
-                         [(4.28, 6.0), (6.0, 8.0)])
+                         [(4.28, 6.0)])
 
     def test_motion_only_follows_sustained_activity(self) -> None:
         motion = np.zeros((90, 180), dtype=np.uint8)
