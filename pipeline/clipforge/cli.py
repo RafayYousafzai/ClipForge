@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import media, reframe, signals, transcribe
@@ -50,22 +51,36 @@ class Progress:
         self.pct = pct
         if self.path:
             with self.path.open("a") as stream:
-                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, **details}) + "\n")
+                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}) + "\n")
 
 
-def download(url: str) -> Path:
+def download(url: str, progress: Progress | None = None) -> Path:
     directory = ROOT / "input"
     directory.mkdir(exist_ok=True)
-    key = hashlib.sha256(url.encode()).hexdigest()[:20]
-    target = directory / f"url-{key}.mp4"
+    target = media.download_path(directory, url)
     if not target.is_file():
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
-            subprocess.run([
+            command = [
                 sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--playlist-items", "1",
                 "-f", "bv[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]",
                 "--merge-output-format", "mp4", "--remux-video", "mp4",
-                "-o", str(Path(tmp) / "source.%(ext)s"), "--", url,
-            ], check=True)
+                "-o", str(Path(tmp) / "source.%(ext)s"),
+            ]
+            if progress and progress.path:
+                command.extend(["--newline", "--progress", "--progress-delta", "2",
+                                "--progress-template", "download:ETA %(progress.eta)s"])
+                with subprocess.Popen([*command, "--", url], stdout=subprocess.PIPE, text=True) as proc:
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        match = re.fullmatch(r"ETA (\d+)", line.strip())
+                        if match:
+                            progress.emit("download", 0, "Downloading source video", eta=int(match[1]))
+                        else:
+                            print(line, end="", flush=True)
+                    if proc.wait():
+                        raise RuntimeError(f"Video download failed (exit {proc.returncode}).")
+            else:
+                subprocess.run([*command, "--", url], check=True)
             (Path(tmp) / "source.mp4").replace(target)
     return target
 
@@ -88,8 +103,11 @@ def main() -> None:
     ap.add_argument("--music", type=Path)
     ap.add_argument("--instructions", default="")
     ap.add_argument("--model", default="opus", help="Claude model alias for clip selection")
+    phase = ap.add_mutually_exclusive_group()
+    phase.add_argument("--only", metavar="I,J,K", help="render these one-based ranks from cached clips.json")
+    ap.add_argument("--selection-file", type=Path, help="save or reuse this job’s selection snapshot")
     ap.add_argument("--reselect", action="store_true", help="ignore cached clip picks")
-    ap.add_argument("--select-only", action="store_true", help="stop after picking clips")
+    phase.add_argument("--select-only", action="store_true", help="stop after picking clips")
     args = ap.parse_args()
 
     progress = Progress(args.progress_file)
@@ -110,18 +128,51 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
     if not 0 < args.min <= args.max:
         raise ValueError("Require 0 < --min <= --max")
     remote = args.video.lower().startswith(("http://", "https://"))
-    progress.emit("download", 0, "Downloading source video" if remote else "Opening local video")
-    src = download(args.video) if remote else Path(args.video).resolve()
+    if args.only is None:
+        progress.emit("download", 0, "Downloading source video" if remote else "Opening local video")
+    if remote:
+        src = (media.download_path(ROOT / "input", args.video) if args.only is not None
+               else download(args.video, progress))
+    else:
+        src = Path(args.video).resolve()
     if not src.is_file():
         raise ValueError(f"Video file does not exist: {src}")
     job = f"{slug(src.stem)}-{file_id(src)}"
     work = WORK_DIR / job
-    work.mkdir(parents=True, exist_ok=True)
-    info = media.probe(src)
-    log(f"job {job}: {info['width']}x{info['height']} @ {info['fps']:.2f}fps, {info['duration'] / 60:.1f} min")
+    picks_file = args.selection_file or work / "clips.json"
+    if args.only is not None:
+        if args.reselect:
+            raise ValueError("--only requires cached picks and cannot be combined with --reselect")
+        if not picks_file.is_file():
+            raise ValueError("No cached selection. Run --select-only first.")
+        cached = json.loads(picks_file.read_text())
+        clips = cached["clips"]
+        if not re.fullmatch(r"[1-9]\d*(,[1-9]\d*)*", args.only):
+            raise ValueError("--only expects comma-separated ranks starting at 1")
+        indices = [int(rank) for rank in args.only.split(",")]
+        if len(set(indices)) != len(indices) or max(indices) > len(clips):
+            raise ValueError(f"Choose distinct ranks between 1 and {len(clips)}")
+        language, mixed = cached["settings"][2:4]
+        if cached.get("source_id", job) != job:
+            raise ValueError("The cached selection belongs to a different source video.")
+        cache = work / cached.get("words_file", f"{language}/words.json")
+        if "words_file" not in cached and not cache.is_file():
+            cache = work / "words.json"
+        words = json.loads(cache.read_text())
+    else:
+        work.mkdir(parents=True, exist_ok=True)
+        clips, words, language, mixed = analyze(args, progress, src, work, count)
+        if args.select_only or not clips:
+            return
+        indices = list(range(1, len(clips) + 1))
+    render(args, progress, src, job, work, clips, indices, words, language, mixed)
 
+
+def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
+            count: int | None) -> tuple[list[dict], list[dict], str, bool]:
+    info = media.probe(src)
     # 1. Transcribe (cached)
-    progress.emit("transcribe", 10, "Preparing the transcript")
+    progress.emit("transcribe", 10, "Preparing the transcript", duration=info["duration"])
     log("transcribing (local Whisper)...")
     audio = work / "audio.wav"
 
@@ -147,26 +198,44 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
     if not cache.exists():
         ensure_audio()
     log(f"  language: {language}")
-    words = transcribe.transcribe(audio, cache, language)
+    progress.emit("transcribe", 12, "Listening to the video", language=language, mixed=mixed)
+
+    def sample(line: str) -> None:
+        progress.emit("transcribe", 12, "Listening to the video", snippet=line)
+
+    words = transcribe.transcribe(audio, cache, language, sample if progress.path else None)
     log(f"  {len(words)} words")
 
     if not words:
         audio.unlink(missing_ok=True)
         log("No speech detected. No clips to render.")
         progress.emit("done", 100, "No speech detected")
-        return
+        return [], words, language, mixed
 
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
     progress.emit("select", 30, "Selecting moments")
     settings = [6, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe]
-    cached = json.loads(picks_file.read_text()) if picks_file.exists() and not args.reselect else {}
+    cached = {}
+    if not args.reselect:
+        if args.selection_file and args.selection_file.is_file():
+            snapshot = json.loads(args.selection_file.read_text())
+            if snapshot.get("source_id") == work.name and snapshot.get("settings") == settings:
+                cached = snapshot
+        if not cached and picks_file.is_file():
+            cached = json.loads(picks_file.read_text())
     if isinstance(cached, dict) and cached.get("settings") == settings:
         clips = cached["clips"]
         suggested = cached["meta"]["suggested"]
+        laugh_count = cached["meta"].get("laugh_count")
+        if laugh_count is None:
+            ensure_audio()
+            laugh_count = len(signals.detect_reactions(audio, words))
     else:
         ensure_audio()
         reactions = signals.detect_reactions(audio, words)
+        laugh_count = len(reactions)
+        progress.emit("select", 32, "Finding standout moments", laugh_count=laugh_count)
         audio.unlink()
         log(f"asking Claude ({args.model}) to select moments...")
         suggested = {}
@@ -175,17 +244,51 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
                                   vibe=args.vibe, suggested=suggested)
         reviewed = review_clips(candidates, words, reactions, args.model, args.cold_open, args.min, args.max)
         clips = prepare_clips(reviewed, words, info["duration"], count, reactions)
-        pending = picks_file.with_suffix(".tmp")
-        pending.write_text(json.dumps({"settings": settings, "meta": {"suggested": suggested}, "clips": clips}, indent=2))
-        pending.replace(picks_file)
+    clips = [{**c, "index": rank, "duration": round(c["end"] - c["start"], 3)}
+             for rank, c in enumerate(clips[:10], 1)]
+    suggested = {**suggested, "count": min(suggested["count"], len(clips))}
+    selection = {"settings": settings, "source_id": work.name, "words_file": str(cache.relative_to(work)),
+                 "meta": {"suggested": suggested, "laugh_count": laugh_count}, "clips": clips}
+    # Write the snapshot from this analysis, even if another CLI shares the source.
+    for target in {picks_file, args.selection_file or picks_file}:
+        with tempfile.NamedTemporaryFile("w", dir=target.parent, delete=False) as pending:
+            json.dump(selection, pending, indent=2)
+        Path(pending.name).replace(target)
     audio.unlink(missing_ok=True)
-    progress.emit("select", 40, f"Selected {len(clips)} clips", suggested=suggested)
-    for i, c in enumerate(clips, 1):
-        log(f"  #{i} [{c['score']}] {c['start']:.1f}-{c['end']:.1f}s  \"{c['hook']}\" — {c['reason']}")
-    if args.select_only or not clips:
-        progress.emit("done", 100, f"Selected {len(clips)} clips")
-        return
+    fields = ("index", "title", "hook", "score", "reason", "start", "end", "duration")
+    candidates = [{k: clip[k] for k in fields} for clip in clips]
+    progress.emit("pick", 40, f"Found {len(clips)} moments", suggested=suggested,
+                  candidates=candidates, laugh_count=laugh_count)
+    for c in clips:
+        log(f"  #{c['index']} {c['title']} [{c['score']}] {c['start']:.1f}–{c['end']:.1f}s "
+            f"({c['duration']:.1f}s)  “{c['hook']}” — {c['reason']}")
+    log(f"  Recommended: {suggested['count']} clips — {suggested['why']}")
+    if not clips:
+        progress.emit("done", 100, "No suitable moments found")
+    return clips, words, language, mixed
 
+
+def render_movie(command: list[str], on_progress: Callable[[int], None]) -> None:
+    last = 0
+    with subprocess.Popen(command, cwd=RENDER_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            match = re.match(r"(Rendered|Encoded) (\d+)/(\d+)", line.strip())
+            if match and int(match[3]):
+                fraction = min(1, int(match[2]) / int(match[3]))
+                pct = int(90 * fraction if match[1] == "Rendered" else 90 + 9 * fraction)
+                if pct > last:
+                    last = pct
+                    on_progress(pct)
+            else:
+                print(line, end="", flush=True)
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, command)
+
+
+def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, work: Path,
+           clips: list[dict], indices: list[int], words: list[dict], language: str, mixed: bool) -> None:
     # 3. Cut, reframe, render each clip
     out_dir = args.out_dir.resolve() if args.out_dir else OUT_DIR / job / time.strftime("%Y-%m-%d_%H-%M")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -200,13 +303,14 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
             shutil.copyfile(args.music, run_dir / music_name)
             music_src = f"jobs/{job}/{run_dir.name}/{music_name}"
 
-        for i, c in enumerate(clips, 1):
-            name = f"{i:02d}-{slug(c['title'])}"
-            log(f"clip {i}/{len(clips)}: {c['title']}")
+        for i, rank in enumerate(indices, 1):
+            c = clips[rank - 1]
+            name = f"{rank:02d}-{slug(c['title'])}"
+            log(f"clip {i}/{len(indices)}: {c['title']}")
 
             def clip_step(stage: str, fraction: float, label: str, **details: object) -> None:
-                pct = 40 + int(59 * (i - 1 + fraction) / len(clips))
-                progress.emit(stage, pct, f"{label} {i}/{len(clips)}", clip=i, **details)
+                pct = 40 + int(59 * (i - 1 + fraction) / len(indices))
+                progress.emit(stage, pct, f"{label} {i}/{len(indices)}", clip=rank, **details)
 
             clip_step("cut", 0, "Cutting clip")
             cut_path = run_dir / f"{name}.mp4"
@@ -266,21 +370,21 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
             shutil.copyfile(run_props, props_path)
 
             out = out_dir / f"{name}.mp4"
-            clip_step("render", 0.45, "Rendering clip")
+            clip_step("render", 0.45, "Rendering clip", clip_pct=0)
             log("  rendering...")
             with tempfile.TemporaryDirectory(dir=out_dir) as pending:
                 movie = Path(pending) / out.name
-                subprocess.run(
-                    ["npx", "remotion", "render", "src/index.ts", "Clip", str(movie),
-                     f"--props={run_props}", "--log=error", "--concurrency=50%"],
-                    cwd=RENDER_DIR, check=True,
+                render_movie(
+                    [str(RENDER_DIR / "node_modules/.bin/remotion"), "render", "src/index.ts", "Clip", str(movie),
+                     f"--props={run_props}", "--concurrency=50%"],
+                    lambda pct: clip_step("render", 0.45 + 0.55 * pct / 100, "Rendering clip", clip_pct=pct),
                 )
                 movie.replace(out)
             log(f"  ✓ {out}")
             result = {key: c[key] for key in ("title", "hook", "score", "reason")}
-            clip_step("render", 1, "Finished clip", result={**result, "filename": out.name})
+            clip_step("render", 1, "Finished clip", clip_pct=100, result={**result, "filename": out.name})
     log(f"done → {out_dir}")
-    progress.emit("done", 100, f"Finished {len(clips)} clips")
+    progress.emit("done", 100, f"Finished {len(indices)} clips")
     if not args.progress_file:
         subprocess.run(["open", str(out_dir)])
 

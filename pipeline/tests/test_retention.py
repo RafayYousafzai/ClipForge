@@ -47,7 +47,7 @@ class RetentionTest(unittest.TestCase):
     def test_auto_threshold_overlap_cap_and_fallback(self) -> None:
         words = [word("hi", i, i + 0.4) for i in range(12)]
         picks = [{**w, "score": 85 - i} for i, w in enumerate(words)]
-        self.assertEqual(len(prepare_clips(picks + picks, words, 12, None)), 8)
+        self.assertEqual(len(prepare_clips(picks + picks, words, 12, None)), 10)
         self.assertEqual(len(prepare_clips(picks[-2:], words, 12, None)), 1)
         self.assertEqual(prepare_clips([picks[-1]], words, 12, None)[0]["score"], 74)
 

@@ -97,3 +97,33 @@ progress::-moz-progress-bar { background: var(--accent); }
   .preview-chip small { border: 0; padding: 0; }
   h1 { font-size: 3.2rem; }
 }
+
+.steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.steps li { display: flex; padding: .6rem .45rem; border-radius: .6rem; }
+.steps li span { flex-shrink: 0; }
+.steps small, .candidate small { display: block; color: var(--muted); font-size: .78rem; }
+.steps .current { background: linear-gradient(100deg, #343218, #22221d, #343218); background-size: 200% 100%; animation: shimmer 3s ease-in-out infinite; }
+.fun-line { color: var(--accent); margin: .8rem 0; }
+.snippets { padding-left: .9rem; margin: .6rem 0; border-left: 2px solid var(--line); }
+.snippets p + p { margin-top: .4rem; }
+.analysis-facts, .moment-time, .render-action span { color: var(--muted); font-size: .875rem; }
+.analysis-facts { margin: .8rem 0; }
+.pick-banner { border-left: 3px solid var(--accent); background: #252419; padding: 1rem 1.2rem; margin-top: 1.5rem; }
+.pick-banner h2 { color: var(--accent); margin: 0 0 .3rem; }
+.quick-picks, .moment-time, .render-action { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; }
+.quick-picks { margin: 1rem 0; }
+.quick-picks button { border: 1px solid var(--line); border-radius: 2rem; padding: .4rem .85rem; }
+.candidate { padding: 1rem; margin: .65rem 0; border: 1px solid var(--line); background: #191919; border-radius: .85rem; }
+.candidate:has(input:checked) { border-color: #898035; }
+.candidate label { display: flex; align-items: flex-start; gap: .8rem; cursor: pointer; }
+.candidate input { accent-color: var(--accent); width: 1.15rem; height: 1.15rem; margin-top: .2rem; }
+.candidate-text { flex: 1; }
+.candidate p { margin: .6rem 0; }
+.candidate video { width: 100%; max-height: 18rem; margin-top: .65rem; background: black; }
+.moment-time { justify-content: space-between; }
+.render-action { margin: 1.2rem 0; }
+.skeleton { aspect-ratio: 9/16; display: flex; flex-direction: column; justify-content: flex-end; gap: .6rem; padding: 1rem;
+  background: linear-gradient(110deg, #242422 30%, #37372e 50%, #242422 70%); background-size: 220% 100%; animation: shimmer 2.5s ease-in-out infinite; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (max-width: 550px) { .steps { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media (prefers-reduced-motion: reduce) { .steps .current, .skeleton { animation: none; } .fun-line { display: none; } }

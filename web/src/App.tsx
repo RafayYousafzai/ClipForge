@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
+import { Picker, Results, Timeline } from './JobProgress'
+import type { Detail, Job, Status } from './JobProgress'
 
-type Status = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
-type Job = { id: string; name: string; created_at: string; status: Status; error: string | null }
-type EventLine = { stage: string; pct: number; message: string; clip?: number; result?: unknown }
-type Detail = Job & {
-  progress: EventLine[]
-  suggested: { count: number; vibe: string; why: string } | null
-  clips: { title: string; hook: string; score: number; reason: string; url: string }[]
+const statusLabel: Record<Status, string> = {
+  queued: 'Queued', running: 'Analyzing', awaiting_choice: 'Choose your clips', rendering: 'Rendering',
+  interrupted: 'Interrupted', done: 'Done', error: 'Failed', cancelled: 'Cancelled',
 }
+
 type Option = readonly [value: string, label: string]
-const counts = [['auto', 'Auto (AI decides)'], ['1', '1'], ['3', '3'], ['5', '5'], ['8', '8']] as const
+const counts = [['auto', 'Auto (choose after analysis)'], ['1', '1'], ['3', '3'], ['5', '5'], ['8', '8']] as const
 const vibes = [['auto', 'Auto'], ['funny', 'Funny 😂'], ['emotional', 'Emotional 🥹'],
   ['motivational', 'Motivational 🔥'], ['philosophy', 'Philosophy 🧠'], ['controversial', 'Controversial 🌶️'],
   ['educational', 'Educational 📚'], ['storytelling', 'Story 📖']] as const
@@ -19,8 +18,6 @@ const lengths = [['short', 'Short 15–30s'], ['medium', 'Medium 30–45s'], ['l
 const languages = [['auto', 'Auto'], ['roman', 'Hinglish'], ['english', 'English'], ['native', 'Native']] as const
 const styles = [['bold', 'Bold'], ['clean', 'Clean'], ['neon', 'Neon']] as const
 const examples = ['only the funniest roasts', 'emotional moments for Instagram']
-const statusLabel: Record<Status, string> = { queued: 'Queued', running: 'In progress', done: 'Done', error: 'Failed', cancelled: 'Cancelled' }
-
 function Options({ label, choices, initial, value, onChange, previews = false }: {
   label: string; choices: readonly Option[]; initial: string; value: string; onChange: (value: string) => void; previews?: boolean
 }) {
@@ -28,7 +25,7 @@ function Options({ label, choices, initial, value, onChange, previews = false }:
     {choices.map(([key, title]) => <label className={`chip ${value === key ? 'chosen' : ''} ${previews ? 'preview-chip' : ''}`} key={key}>
       <input type="radio" name={label} value={key} checked={value === key} onChange={() => onChange(key)} />
       {previews && <span className={`sample ${key}`} aria-hidden="true">Make it <b>count.</b></span>}
-      <span>{title}</span>{key === initial && <small>AI pick</small>}
+      <span>{title}</span>{key === initial && label !== 'Clips' && <small>AI pick</small>}
     </label>)}
   </div></fieldset>
 }
@@ -111,22 +108,21 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
   </form>
 }
 
-const steps = [['download', 'Prepare video'], ['transcribe', 'Transcribe'], ['select', 'Pick moments'],
-  ['cut', 'Cut'], ['track', 'Track faces'], ['render', 'Render']] as const
-
 function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; newJob: () => void }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'cancel' | 'remove' | null>(null)
-  const live = job.status === 'running' || job.status === 'queued'
-  const last = job.progress[job.progress.length - 1]
-  const current = [...job.progress].reverse().find(e => steps.some(([key]) => key === e.stage))
-  const clip = current?.clip
-  const position = steps.findIndex(([key]) => key === current?.stage)
-  const recommendation = job.suggested
-  let message = last?.message ?? (job.status === 'queued' ? 'Waiting in queue' : 'Starting CLI…')
-  if (job.status === 'cancelled') message = 'Job cancelled'
-  if (job.status === 'error') message = 'Processing stopped'
+  const live = ['queued', 'running', 'rendering'].includes(job.status)
+  async function advance(action: 'render' | 'retry', indices?: number[]) {
+    setPending(true)
+    setError('')
+    try {
+      await read(`/api/jobs/${job.id}/${action}`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: indices && JSON.stringify({ clips: indices }) })
+      refresh()
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not update this job.') }
+    finally { setPending(false) }
+  }
   async function remove() {
     setPending(true)
     try {
@@ -140,16 +136,8 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
     <button className="text-button" onClick={newJob}>← New job</button>
     <h1>{statusLabel[job.status]}<em>.</em></h1><p className="job-name">{job.name}</p>
     <div className="progress-panel">
-      <div className="progress-top"><strong>{message}</strong>
-        <span>{last?.pct ?? 0}%</span></div>
-      <progress aria-label="Job progress" value={last?.pct ?? 0} max={100} />
-      <ol className="steps">{steps.map(([key, label], i) => {
-        const seen = job.progress.some(e => e.stage === key && (i < 3 || e.clip === clip))
-        const complete = seen && (i < position || job.status === 'done' || (key === 'render' && !!current?.result))
-        return <li className={complete ? 'complete' : live && i === position ? 'current' : ''} key={key}>
-          <span aria-hidden="true">{complete ? '✓' : '○'}</span>{label}{i >= 3 && clip ? ` · clip ${clip}` : ''}
-        </li>
-      })}</ol>
+      <Timeline job={job} />
+      {job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
       {job.error && <p className="notice" role="alert">{job.error}</p>}
       {confirm ? <div className="confirm"><span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
         <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
@@ -157,14 +145,10 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
         <button className="text-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
       {error && <p role="alert">{error}</p>}
     </div>
-    {recommendation && <p className="recommendation"><strong>AI suggests: {recommendation.count} {recommendation.vibe} {recommendation.count === 1 ? 'clip' : 'clips'}</strong> — {recommendation.why}</p>}
-    <h2>Clips <span className="counter">{job.clips.length}</span></h2>
-    {job.clips.length === 0 && <p className="muted">{live ? 'Your clips will appear here as each render finishes.' : 'No finished clips.'}</p>}
-    <div className="clip-grid">{job.clips.map(c => <article className="clip-card" key={c.url}>
-      <video src={c.url} controls playsInline preload="metadata" aria-label={c.title} />
-      <div className="clip-info"><span className="score">{c.score}/100</span><h3>{c.hook}</h3>
-        <p className="clip-title">{c.title}</p><p>{c.reason}</p><a href={c.url} download>Download ↓</a></div>
-    </article>)}</div>
+    {job.status === 'awaiting_choice' && <Picker job={job} busy={pending} choose={indices => advance('render', indices)} />}
+    {job.status !== 'awaiting_choice' && job.suggested && <p className="recommendation">
+      <strong>AI recommends {job.suggested.count}</strong> — {job.suggested.why}</p>}
+    {(job.status === 'rendering' || !live && job.status !== 'awaiting_choice' || job.clips.length > 0) && <Results job={job} />}
   </section>
 }
 

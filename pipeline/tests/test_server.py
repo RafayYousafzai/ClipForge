@@ -71,62 +71,97 @@ class ServerTest(unittest.TestCase):
             time.sleep(.01)
         self.fail(f"Expected {status}, got {job}")
 
-    def test_fifo_live_clips_range_and_persistence(self) -> None:
+    def candidate_event(self, n: int = 3) -> dict:
+        return {"stage": "pick", "pct": 40, "message": "Found moments",
+                "suggested": {"count": 2, "vibe": "funny", "why": "Two distinct punchlines."},
+                "candidates": [{"index": i, "title": f"Comedy {i}", "hook": "Wait for it", "score": 95 - i,
+                                "reason": "Strong finish", "start": i * 30, "end": i * 30 + 20, "duration": 20}
+                               for i in range(1, n + 1)]}
+
+    def test_choose_while_next_job_runs_and_serve_live_clips(self) -> None:
         payload = b"video" * 450_000
         response = self.client.post("/api/jobs", files={"file": ("../talk.mp4", payload, "video/mp4")},
-                                    data={"clips": "10", "length": "long", "captions": "english",
-                                          "style": "neon", "vibe": "funny", "instructions": "-keep the payoff"})
+                                    data={"length": "long", "captions": "english", "style": "neon",
+                                          "vibe": "funny", "instructions": "-keep the payoff"})
         self.assertEqual(response.status_code, 202, response.text)
         first = response.json()["id"]
         self.await_status(first, "running")
         second = self.submit()
-        third = self.submit()
-        self.await_status(second, "queued")
-        self.assertEqual(len(self.processes), 1)
         process = self.processes[0]
         upload = self.root / "input/uploads" / first / "talk.mp4"
         self.assertEqual(upload.read_bytes(), payload)
         self.assertIn(str(upload), process.command)
-        for flag, expected in [("-n", "10"), ("--style", "neon"), ("--min", "45"), ("--max", "90"),
+        self.assertIn("--select-only", process.command)
+        for flag, expected in [("--style", "neon"), ("--min", "45"), ("--max", "90"),
                                ("--vibe", "funny"), ("--captions", "english")]:
             self.assertEqual(process.command[process.command.index(flag) + 1], expected)
         self.assertIn("--instructions=-keep the payoff", process.command)
-
-        suggestion = {"count": 2, "vibe": "funny", "why": "Two distinct punchlines."}
-        result = {"title": "Comedy", "hook": "Wait for it", "score": 91, "reason": "Strong finish", "filename": "01-joke.mp4"}
-        events = [{"stage": "select", "pct": 40, "message": "Picked", "suggested": suggestion},
-                  {"stage": "render", "pct": 69, "message": "Finished clip 1/2", "clip": 1, "result": result}]
-        process.output.mkdir()
-        (process.output / result["filename"]).write_bytes(b"abcdefghij")
-        lines = ''.join(json.dumps(e) + "\n" for e in events)
-        process.progress.write_text(lines + '{"stage":')
-        live = self.client.get(f"/api/jobs/{first}").json()
-        self.assertEqual(live["suggested"], suggestion)
-        self.assertEqual(live["progress"], events)
-        clip, = live["clips"]
-        self.assertEqual(clip["hook"], result["hook"])
-        media = self.client.get(clip["url"], headers={"Range": "bytes=2-4"})
-        self.assertEqual((media.status_code, media.content), (206, b"cde"))
-        self.assertEqual(media.headers["content-range"], "bytes 2-4/10")
-        process.progress.write_text(lines)
+        pick = self.candidate_event()
+        process.progress.write_text(json.dumps(pick) + "\n")
         process.finish()
-        self.await_status(first, "done")
+        waiting = self.await_status(first, "awaiting_choice")
+        self.assertEqual(waiting["candidates"], pick["candidates"])
+        self.assertEqual(waiting["suggested"], pick["suggested"])
         self.await_status(second, "running")
-        self.assertEqual(self.processes[1].output.name, second)
+        endpoint = f"/api/jobs/{first}/render"
+        for invalid in ([], [0], [4], [2, 2], [True], ["2"]):
+            self.assertEqual(self.client.post(endpoint, json={"clips": invalid}).status_code, 422)
+        self.assertEqual(self.client.post(endpoint, json={"clips": [3, 1]}).json()["status"], "rendering")
+        self.assertEqual(self.client.post(endpoint, json={"clips": [2]}).status_code, 409)
+        self.assertEqual(len(self.processes), 2)
+        preview = self.client.get(f"/media/source/{first}", headers={"Range": "bytes=0-4"})
+        self.assertEqual((preview.status_code, preview.content), (206, b"video"))
         self.processes[1].progress.write_text('{"stage":"error","pct":30,"message":"Selection failed"}\n')
         self.processes[1].finish(1)
         self.assertEqual(self.await_status(second, "error")["error"], "Selection failed")
-        self.await_status(third, "running")
-        self.processes[2].finish()
-        self.await_status(third, "done")
-        self.assertEqual([j["id"] for j in self.client.get("/api/jobs").json()], [third, second, first])
+        self.await_process_count(3)
+        render = self.processes[2]
+        self.assertEqual(render.command[render.command.index("--only") + 1], "1,3")
+        self.assertEqual(render.command[render.command.index("--selection-file") + 1],
+                         process.command[process.command.index("--selection-file") + 1])
+        result = {**pick["candidates"][0], "filename": "01-joke.mp4"}
+        event = {"stage": "render", "pct": 69, "message": "Finished clip", "clip": 1, "result": result}
+        render.output.mkdir()
+        (render.output / result["filename"]).write_bytes(b"abcdefghij")
+        render.progress.write_text(json.dumps(event) + '\n{"stage":')
+        live = self.client.get(f"/api/jobs/{first}").json()
+        self.assertEqual(live["progress"][-1], event)
+        self.assertEqual(live["suggested"], pick["suggested"])
+        clip, = live["clips"]
+        self.assertEqual(clip["index"], 1)
+        media = self.client.get(clip["url"], headers={"Range": "bytes=2-4"})
+        self.assertEqual((media.status_code, media.content), (206, b"cde"))
+        render.progress.write_text(json.dumps(event) + '\n{"stage":"done","pct":100,"message":"Finished"}\n')
+        render.finish()
+        self.await_status(first, "done")
+        self.assertEqual([j["id"] for j in self.client.get("/api/jobs").json()], [second, first])
         self.assertEqual(self.client.get("/").text, "ClipForge Studio")
         self.assertEqual(self.client.delete(f"/api/jobs/{first}?action=cancel").status_code, 409)
         saved = json.loads((self.root / "work/jobs.json").read_text())
-        self.assertEqual([j["status"] for j in saved], ["done", "error", "done"])
+        self.assertEqual([j["status"] for j in saved], ["done", "error"])
         self.assertEqual(self.client.delete(f"/api/jobs/{first}").json()["status"], "removed")
         self.assertFalse(upload.exists())
         self.assertEqual(self.client.get(clip["url"]).status_code, 404)
+        self.assertEqual(self.client.get(f"/media/source/{first}").status_code, 404)
+
+    def await_process_count(self, count: int) -> None:
+        deadline = time.monotonic() + 3
+        while len(self.processes) < count and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(len(self.processes), count)
+
+    def test_upfront_count_renders_top_ranks(self) -> None:
+        job = self.submit(clips="3")
+        self.await_status(job, "running")
+        self.processes[0].progress.write_text(json.dumps(self.candidate_event(5)) + "\n")
+        self.processes[0].finish()
+        self.await_process_count(2)
+        render = self.processes[1]
+        self.assertEqual(render.command[render.command.index("--only") + 1], "1,2,3")
+        self.assertEqual(self.await_status(job, "rendering")["selected"], [1, 2, 3])
+        render.progress.write_text('{"stage":"done","pct":100,"message":"Finished"}\n')
+        render.finish()
+        self.await_status(job, "done")
 
     def test_cancel_queued_and_running(self) -> None:
         first = self.submit()
@@ -146,13 +181,30 @@ class ServerTest(unittest.TestCase):
         options = {"clips": "auto", "length": "medium", "style": "bold", "captions": "roman",
                    "instructions": "", "vibe": "auto"}
         entries = [{"id": k, "status": k, "source": "https://example.org/v", "name": "talk",
-                    "created_at": "2026-11-01", "options": options, "error": None} for k in ("done", "running", "queued")]
+                    "created_at": "2026-11-01", "options": options, "error": None} for k in ("done", "running", "rendering", "queued")]
+        entries[2].update(selected=[1, 3], attempt=1, candidates=self.candidate_event()["candidates"])
+        run = other / "work/web-jobs/rendering"
+        run.mkdir(parents=True)
+        out = other / "output/rendering"
+        out.mkdir(parents=True)
+        (out / "01-moment.mp4").touch()
+        result = {**entries[2]["candidates"][0], "filename": "01-moment.mp4"}
+        (run / "render-1.jsonl").write_text(json.dumps({"stage": "render", "clip": 1, "result": result}) + "\n")
         (other / "work/jobs.json").write_text(json.dumps(entries))
         with TestClient(create_app(other)) as restarted:
             self.assertEqual(restarted.get("/api/jobs/done").json()["status"], "done")
-            self.assertEqual(restarted.get("/api/jobs/running").json()["status"], "error")
+            for job in ("running", "rendering"):
+                self.assertEqual(restarted.get(f"/api/jobs/{job}").json()["status"], "interrupted")
+                self.assertEqual(restarted.post(f"/api/jobs/{job}/retry").status_code, 202)
             self.assertEqual(restarted.get("/api/jobs/queued").json()["status"], "running")
             self.processes[0].finish()
+            self.await_process_count(2)
+            self.assertIn("--select-only", self.processes[1].command)
+            self.processes[1].finish()
+            self.await_process_count(3)
+            render = self.processes[2]
+            self.assertEqual(render.command[render.command.index("--only") + 1], "3")
+            render.finish()
 
     def test_invalid_submissions(self) -> None:
         api = "/api/jobs"

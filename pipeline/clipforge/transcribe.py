@@ -1,5 +1,9 @@
 """Local transcription with word timestamps (MLX Whisper, runs on Apple Silicon GPU)."""
 import json
+import re
+from collections.abc import Callable
+from contextlib import nullcontext, redirect_stdout
+from io import TextIOBase
 import wave
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -47,17 +51,40 @@ def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
     return language, mixed
 
 
-def transcribe(audio: Path, cache: Path, language: str) -> list[dict]:
+class SegmentSamples(TextIOBase):
+    """Whisper prints each timestamped segment as it is decoded in verbose mode."""
+    def __init__(self, report: Callable[[str], None]) -> None:
+        self.report = report
+        self.segments = 0
+        self.buffer = ""
+
+    def write(self, text: str) -> int:
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            match = re.match(r"^\[[\d:.]+ --> [\d:.]+\]\s*(.+)", line)
+            if match:
+                if self.segments < 3 or self.segments % 20 == 0:
+                    self.report(match[1].strip()[:240])
+                self.segments += 1
+        return len(text)
+
+
+def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str], None] | None = None) -> list[dict]:
     """Returns a flat list of words: {text, start, end}. Cached to disk."""
     if cache.exists():
-        return json.loads(cache.read_text())
+        words = json.loads(cache.read_text())
+        if on_sample and words:
+            on_sample(" ".join(w["text"] for w in words[:18])[:240])
+        return words
 
     import mlx_whisper
 
     # turbo is weak on non-English; use full large-v3 there
     model = MODEL if language == "en" else "mlx-community/whisper-large-v3-mlx"
-    result = mlx_whisper.transcribe(str(audio), path_or_hf_repo=model, word_timestamps=True, verbose=False,
-                                    language=language, task="transcribe", condition_on_previous_text=False)
+    with redirect_stdout(SegmentSamples(on_sample)) if on_sample else nullcontext():
+        result = mlx_whisper.transcribe(str(audio), path_or_hf_repo=model, word_timestamps=True, verbose=bool(on_sample),
+                                        language=language, task="transcribe", condition_on_previous_text=False)
     words = []
     for seg in result["segments"]:
         for w in seg.get("words", []):

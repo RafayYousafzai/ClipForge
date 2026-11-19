@@ -171,7 +171,7 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
     for window, lo, hi in windows:
         if not window:
             continue
-        prompt = PROMPT.format(count=f"the {n} best moments" if n else "all viable candidates",
+        prompt = PROMPT.format(count=f"the {n} best moments" if n else "up to 10 viable candidates",
                                min_len=min_len, max_len=max_len, transcript=marked_transcript(window, reactions or [], lo, hi),
                                vibe_guidance=("Pick whatever moments are strongest." if vibe == "auto"
                                               else f"User wants {vibe} moments."),
@@ -247,6 +247,6 @@ def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: 
         if any(clip["start"] < other["end"] and other["start"] < clip["end"] for other in selected):
             continue
         selected.append(clip)
-        if len(selected) == (limit or 8):
+        if len(selected) >= min(limit or 10, 10):
             break
     return selected

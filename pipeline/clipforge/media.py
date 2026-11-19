@@ -1,8 +1,14 @@
 """Thin ffmpeg/ffprobe helpers."""
+import hashlib
 import json
 import re
 import subprocess
 from pathlib import Path
+
+
+def download_path(directory: Path, url: str) -> Path:
+    key = hashlib.sha256(url.encode()).hexdigest()[:20]
+    return directory / f"url-{key}.mp4"
 
 
 def probe(path: Path) -> dict:

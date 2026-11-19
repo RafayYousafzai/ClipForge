@@ -1,12 +1,14 @@
 """Local web app and its persistent, single-worker CLI queue."""
 import fcntl
 import json
+import mimetypes
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,12 +18,19 @@ from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StrictInt
 
+from .media import download_path
 from .select_clips import VIBES
 
 ROOT = Path(__file__).resolve().parents[2]
 LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
+
+
+class RenderRequest(BaseModel):
+    clips: list[StrictInt]
 
 
 class JobQueue:
@@ -47,14 +56,8 @@ class JobQueue:
         if self.history.exists():
             self.jobs = {job["id"]: job for job in json.loads(self.history.read_text())}
             for job in self.jobs.values():
-                if job["status"] == "running":
-                    events = self.progress(job["id"])
-                    last = events[-1] if events else {}
-                    if last.get("stage") == "done":
-                        job.update(status="done", error=None)
-                    else:
-                        reason = last.get("message") if last.get("stage") == "error" else None
-                        job.update(status="error", error=reason or "The server stopped during this job.")
+                if job["status"] in ("running", "rendering"):
+                    job.update(status="interrupted", error="The server stopped during this job.")
             self.save()
         self.worker.start()
 
@@ -81,7 +84,7 @@ class JobQueue:
     def enqueue(self, job_id: str, name: str, source: str, options: dict) -> None:
         with self.changed:
             self.jobs[job_id] = {"id": job_id, "name": name, "source": source, "options": options,
-                                 "status": "queued", "error": None,
+                                 "status": "queued", "queued_at": time.time(), "error": None,
                                  "created_at": datetime.now(timezone.utc).isoformat()}
             try:
                 self.save()
@@ -90,25 +93,80 @@ class JobQueue:
                 raise
             self.changed.notify()
 
+    def next_job(self) -> dict | None:
+        waiting = (j for j in self.jobs.values() if j["status"] == "queued"
+                   or (j["status"] == "rendering" and "queued_at" in j))
+        return min(waiting, key=lambda j: j.get("queued_at", 0), default=None)
+
+    def queue_render(self, job: dict, indices: list[int]) -> None:
+        job.update(status="rendering", selected=sorted(indices), queued_at=time.time(), error=None)
+        job.setdefault("chosen_at", job["queued_at"])
+        self.changed.notify()
+
+    def choose(self, job_id: str, indices: list[int]) -> dict:
+        with self.changed:
+            job = self.get(job_id)
+            if job["status"] != "awaiting_choice":
+                raise HTTPException(409, "This job is no longer waiting for a choice.")
+            available = {c["index"] for c in job["candidates"]}
+            if not indices or len(indices) != len(set(indices)) or not available.issuperset(indices):
+                raise HTTPException(422, "Choose one or more distinct candidate ranks from this job.")
+            self.queue_render(job, indices)
+            self.save()
+            return {"id": job_id, "status": job["status"]}
+
+    def retry(self, job_id: str) -> dict:
+        with self.changed:
+            job = self.get(job_id)
+            if job["status"] != "interrupted":
+                raise HTTPException(409, "Only interrupted jobs can be retried.")
+            if job.get("selected"):
+                self.queue_render(job, job["selected"])
+            else:
+                (self.runs / job_id / "progress.jsonl").unlink(missing_ok=True)
+                job.update(status="queued", queued_at=time.time(), error=None)
+                self.changed.notify()
+            self.save()
+            return {"id": job_id, "status": job["status"]}
+
     def work(self) -> None:
         while True:
             with self.changed:
-                self.changed.wait_for(lambda: self.stopping or any(j["status"] == "queued" for j in self.jobs.values()))
+                self.changed.wait_for(lambda: self.stopping or self.next_job() is not None)
                 if self.stopping:
                     return
-                job = next(j for j in self.jobs.values() if j["status"] == "queued")
+                job = self.next_job()
+                assert job is not None
                 job_id = job["id"]
                 run = self.runs / job_id
                 options = job["options"]
                 lo, hi = LENGTHS[options["length"]]
-                command = [sys.executable, "-m", "clipforge.cli", job["source"], "-n", options["clips"],
+                out = self.root / "output" / job_id
+                command = [sys.executable, "-m", "clipforge.cli", job["source"],
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
                            "--style", options["style"], "--captions", options["captions"],
-                           "--instructions=" + options["instructions"], "--progress-file", str(run / "progress.jsonl"),
-                           "--out-dir", str(self.root / "output" / job_id)]
+                           "--instructions=" + options["instructions"], "--selection-file", str(run / "clips.json"),
+                           "--out-dir", str(out)]
+                job.pop("queued_at", None)
+                rendering = bool(job.get("selected"))
+                if rendering:
+                    completed = {e["clip"] for e in self.progress(job_id)
+                                 if "result" in e and (out / e["result"]["filename"]).is_file()}
+                    pending = [i for i in job["selected"] if i not in completed]
+                    if not pending:
+                        job.update(status="done", error=None)
+                        self.save()
+                        continue
+                    command.extend(["--only", ",".join(map(str, pending))])
+                    job["attempt"] = job.get("attempt", 0) + 1
+                    progress_file = run / f"render-{job['attempt']}.jsonl"
+                else:
+                    command.append("--select-only")
+                    progress_file = run / "progress.jsonl"
+                command.extend(["--progress-file", str(progress_file)])
                 try:
                     run.mkdir(exist_ok=True)
-                    job["status"] = "running"
+                    job["status"] = "rendering" if rendering else "running"
                     self.save()
                     with (run / "cli.log").open("ab") as log:
                         proc = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
@@ -123,22 +181,49 @@ class JobQueue:
             code = proc.wait()
             with self.changed:
                 self.active = None
-                if job["status"] == "running":
-                    if code == 0:
-                        job["status"] = "done"
-                    else:
-                        events = self.progress(job_id)
-                        reason = next((e["message"] for e in reversed(events) if e["stage"] == "error"), None)
-                        job.update(status="error", error=reason or ("Server stopped during processing." if self.stopping
-                                                                   else f"ClipForge exited with code {code}."))
-                    self.save()
+                if job["status"] not in ("running", "rendering"):
+                    continue
+                events = self.read_events(progress_file)
+                last = events[-1] if events else {}
+                if self.stopping:
+                    job.update(status="interrupted", error="The server stopped during this job.")
+                elif code:
+                    reason = last.get("message") if last.get("stage") == "error" else None
+                    job.update(status="error", error=reason or f"ClipForge exited with code {code}.")
+                elif not rendering and last.get("candidates"):
+                    job.update(status="awaiting_choice", candidates=last["candidates"], suggested=last["suggested"])
+                    if options["clips"] != "auto":
+                        top = job["candidates"][:int(options["clips"])]
+                        self.queue_render(job, [c["index"] for c in top])
+                elif last.get("stage") == "done":
+                    job["status"] = "done"
+                else:
+                    job.update(status="error", error="ClipForge exited without a final progress record.")
+                self.save()
 
-    def progress(self, job_id: str) -> list[dict]:
-        path = self.runs / job_id / "progress.jsonl"
+    @staticmethod
+    def read_events(path: Path) -> list[dict]:
         if not path.is_file():
             return []
-        # The CLI may be partway through appending the last record.
+        # A power cut can leave the final JSON line incomplete.
         return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
+
+    def progress(self, job_id: str) -> list[dict]:
+        run = self.runs / job_id
+        events = self.read_events(run / "progress.jsonl")
+        job = self.get(job_id)
+        if "chosen_at" in job:
+            events.append({"stage": "queue", "pct": 40, "message": "Waiting to render", "at": job["chosen_at"]})
+        for attempt in range(1, job.get("attempt", 0) + 1):
+            batch = self.read_events(run / f"render-{attempt}.jsonl")
+            if attempt > 1 and events:
+                previous = events[-1]
+                events.append({"stage": "interrupted", "pct": previous.get("pct", 40),
+                               "at": previous.get("at"), "message": "Render interrupted"})
+            events.extend(batch)
+        if job["status"] == "done" and events and events[-1]["stage"] != "done":
+            events.append({"stage": "done", "pct": 100, "at": events[-1].get("at"), "message": "Finished rendering"})
+        return events
 
     def get(self, job_id: str) -> dict:
         if job_id not in self.jobs:
@@ -147,31 +232,33 @@ class JobQueue:
 
     @staticmethod
     def summary(job: dict) -> dict:
-        return {k: v for k, v in job.items() if k != "source"}
+        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested")}
 
     def detail(self, job_id: str) -> dict:
         with self.changed:
             job = self.get(job_id)
             events = self.progress(job_id)
-            clips = []
-            suggested = None
+            clips = {}
+            suggested = job.get("suggested")
             for event in events:
                 if "suggested" in event:
                     suggested = event["suggested"]
                 if "result" in event:
                     result = event["result"]
-                    clips.append({k: result[k] for k in ("title", "hook", "score", "reason")} |
-                                 {"url": f"/media/{job_id}/{quote(result['filename'])}"})
-            return {**self.summary(job), "progress": events, "suggested": suggested, "clips": clips}
+                    rank = event["clip"]
+                    clips[rank] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
+                        "index": rank, "url": f"/media/{job_id}/{quote(result['filename'])}"}
+            return {**self.summary(job), "progress": events, "suggested": suggested,
+                    "candidates": job.get("candidates", []), "clips": list(clips.values())}
 
     def delete(self, job_id: str, action: str | None) -> dict:
         with self.changed:
             job = self.get(job_id)
-            live = job["status"] in ("queued", "running")
+            live = job["status"] in ("queued", "running", "rendering")
             if action and action != ("cancel" if live else "remove"):
                 raise HTTPException(409, "Job status changed. Refresh and try again.")
             if live:
-                if job["status"] == "running":
+                if job["status"] in ("running", "rendering") and "queued_at" not in job:
                     self.stop_process()
                 job["status"] = "cancelled"
                 self.save()
@@ -288,6 +375,29 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.get("/api/jobs/{job_id}")
     def detail(job_id: str) -> dict:
         return app.state.queue.detail(job_id)
+
+    @app.post("/api/jobs/{job_id}/render", status_code=202)
+    def render(job_id: str, request: RenderRequest) -> dict:
+        return app.state.queue.choose(job_id, request.clips)
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=202)
+    def retry(job_id: str) -> dict:
+        return app.state.queue.retry(job_id)
+
+    @app.get("/media/source/{job_id}")
+    def source(job_id: str) -> FileResponse:
+        queue = app.state.queue
+        with queue.changed:
+            source = queue.get(job_id)["source"]
+            if source.lower().startswith(("http://", "https://")):
+                path = download_path(root / "input", source)
+            else:
+                path = Path(source)
+            if not path.is_file():
+                raise HTTPException(404, "Source video unavailable.")
+            mime = mimetypes.guess_type(path.name)[0] or ""
+            return FileResponse(path, media_type=mime if mime.startswith("video/") else "application/octet-stream",
+                                headers={"X-Content-Type-Options": "nosniff"})
 
     @app.delete("/api/jobs/{job_id}")
     def delete(job_id: str, action: Literal["cancel", "remove"] | None = None) -> dict:
