@@ -1,7 +1,7 @@
 import {getInfo} from '@remotion/google-fonts/Montserrat';
 import {useMemo} from 'react';
 import {
-  AbsoluteFill, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
+  AbsoluteFill, Audio, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
   spring, staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import type {ClipProps, Word} from './types';
@@ -33,11 +33,40 @@ function chunkWords(words: Word[]): Word[][] {
 
 const normalize = (text: string) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 
-export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook}: ClipProps) => {
+const palettes = {
+  bold: {box: '#ffce32', ink: '#17130a', size: 82, shadow: '0 4px #25201a, 0 8px #100d0a, 0 12px 18px #000a'},
+  clean: {box: '#f9f7f1', ink: '#18202a', size: 72, shadow: '0 2px #26303a, 0 5px 10px #000b'},
+  neon: {box: '#5afae4', ink: '#071f2c', size: 80, shadow: '0 3px #412269, 0 6px #26103e, 0 0 18px #bc65ff'},
+};
+
+export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook, cutFrames = [], style = 'bold', musicSrc}: ClipProps) => {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
-  const scale = Math.max(height / srcHeight, width / srcWidth);
+  const palette = palettes[style];
+  const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
+  const beats = useMemo(() => {
+    const events = [0];
+    const marked = words.filter(w => w.marked ?? keywords.has(normalize(w.text)));
+    for (const next of [...marked.map(w => Math.round(w.start * fps)), durationInFrames]) {
+      while (events[events.length - 1] + fps * 4 < next) events.push(events[events.length - 1] + fps * 4);
+      if (next < durationInFrames && next > events[events.length - 1]) events.push(next);
+    }
+    return events;
+  }, [words, keywords, fps, durationInFrames]);
+  const beat = beats.filter(f => f <= frame).at(-1) ?? 0;
+  const pulse = (age: number, hookBeat: boolean) => {
+    const amount = interpolate(age, hookBeat ? [0, 3, 10, 23] : [0, 6, 12, 24],
+      hookBeat ? [0.55, 1, 0.8, 0] : [0, 1, 0.8, 0], clamp);
+    return 0.12 * amount * amount * (3 - 2 * amount);
+  };
+  const cut = cutFrames.filter(f => f <= frame).at(-1);
+  const nextCut = cutFrames.find(f => f > frame);
+  const preCut = nextCut === undefined ? 0 : interpolate(nextCut - frame, [0, 5], [0.05, 0], clamp);
+  const beatZoom = cut !== undefined && cut > beat
+    ? Math.max(0.05, pulse(cut - beat, beat === 0)) * interpolate(frame - cut, [0, 3], [1, 0], clamp)
+    : pulse(frame - beat, beat === 0);
+  const scale = Math.max(height / srcHeight, width / srcWidth) * (1 + Math.max(preCut, beatZoom));
   const videoWidth = srcWidth * scale;
   const videoHeight = srcHeight * scale;
   const center = srcHeight >= srcWidth || crop.length === 0 ? 0.5 : crop.length === 1
@@ -45,30 +74,47 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
   const left = Math.min(0, Math.max(width - videoWidth, width / 2 - videoWidth * center));
   const chunks = useMemo(() => chunkWords(words), [words]);
   const active = chunks.find((chunk) => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
-  const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
+  const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + 0.55).at(-1);
   const enter = (start: number) => spring({fps, frame: frame - start * fps, config: {damping: 15, stiffness: 280}});
-  const hookEnd = Math.min(2.6, durationInFrames / fps);
+  const hookEnd = Math.min(1.5, durationInFrames / fps);
   const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
-  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily, fontWeight: 900}}>
+  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: `${fontFamily}, "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`, fontWeight: 900}}>
     {videoSrc && <OffthreadVideo src={staticFile(videoSrc)} style={{
       position: 'absolute', width: videoWidth, height: videoHeight, maxWidth: 'none',
       top: (height - videoHeight) / 2, transform: `translateX(${left}px)`,
     }}/>}
+    {beats.map(f => <Sequence key={f} from={f} durationInFrames={9}>
+      <Audio src={staticFile('sfx/whoosh.wav')} volume={f === 0 ? 0.35 : 0.22}/>
+    </Sequence>)}
+    {words.map((w, i) => w.emoji && <Sequence key={i} from={Math.round(w.start * fps)} durationInFrames={4}>
+      <Audio src={staticFile('sfx/pop.wav')} volume={0.25}/>
+    </Sequence>)}
+    {musicSrc && <Audio src={staticFile(musicSrc)} loop volume={() => {
+      const distance = words.reduce((gap, w) => Math.min(gap, Math.max(w.start - time, time - w.end, 0)), 1);
+      return interpolate(distance, [0, 0.3], [0.12, 0.21], clamp);
+    }}/>}
+    {emojiWord && <div style={{position: 'absolute', top: '55%', width: '100%', textAlign: 'center',
+      fontSize: 115, transform: `scale(${0.7 + 0.3 * enter(emojiWord.start)})`}}>{emojiWord.emoji}</div>}
     {active && <div style={{
       position: 'absolute', top: '68%', left: '4%', width: '92%', textAlign: 'center',
       transform: `translateY(-50%) scale(${0.86 + 0.14 * enter(active[0].start)})`,
-      fontSize: 88, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
-      WebkitTextStroke: '14px black', paintOrder: 'stroke', textShadow: '0 6px 14px #0009',
+      fontSize: palette.size, lineHeight: 1.18, textTransform: 'uppercase', color: 'white',
+      WebkitTextStroke: '5px #171820', paintOrder: 'stroke', textShadow: palette.shadow,
     }}>
       {active.map((word, i) => {
         const spoken = word.start <= time && time < word.end;
-        const marked = keywords.has(normalize(word.text));
+        if (word.start > time) return null;
+        const marked = word.marked ?? keywords.has(normalize(word.text));
+        const progress = enter(word.start);
+        const age = frame - word.start * fps;
         return <span key={i}>{i > 0 && ' '}<span style={{
           display: 'inline-block', maxWidth: '100%', overflowWrap: 'anywhere',
-          color: marked ? '#3CFF7A' : spoken ? '#FFE600' : 'white',
-          fontSize: marked ? '1.15em' : undefined,
-          transform: spoken ? `scale(${0.8 + 0.2 * enter(word.start)})` : undefined,
+          background: spoken ? palette.box : undefined, color: spoken ? palette.ink : 'white',
+          padding: '0 0.09em', borderRadius: '0.17em', WebkitTextStroke: spoken ? '0' : undefined,
+          textShadow: spoken ? '0 2px 1px #0002' : palette.shadow,
+          transform: `translateX(${marked && age < 7 ? Math.sin(age * 2.1) * (7 - age) * 0.6 : 0}px)
+            scale(${marked ? 1.4 - 0.4 * progress : 0.72 + 0.28 * progress})`,
         }}>{word.text}</span></span>;
       })}
     </div>}
@@ -80,7 +126,7 @@ export const Clip = ({videoSrc, srcWidth, srcHeight, crop, words, emphasis, hook
         display: 'inline-block', maxWidth: '84%', backgroundColor: 'white', color: 'black',
         padding: '22px 38px', borderRadius: 30, fontSize: 66, lineHeight: 1.12,
         overflowWrap: 'anywhere', opacity: fade,
-        transform: `rotateX(${-90 * (1 - enter(0))}deg) scale(${0.9 + fade * 0.1})`,
+        transform: `rotateX(${-12 * (1 - enter(0))}deg) scale(${1.15 - 0.15 * enter(0)})`,
       }}>{hook}</div>
     </div>}
     <div style={{position: 'absolute', bottom: 0, left: 0, height: 8, background: 'white',

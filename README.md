@@ -26,3 +26,19 @@ pipeline/.venv/bin/python -m clipforge.cli input/test.mp4 -n 3
 
 Find finished videos in `output/<job>/`. Use `--select-only` to inspect picks, or `--reselect` to request new ones.
 Run `cd render && npm run studio` to preview the default composition.
+
+## Retention editing
+
+```sh
+pipeline/.venv/bin/python -m clipforge.cli input/igl-s2e9.mp4
+pipeline/.venv/bin/python -m clipforge.cli input/igl-s2e9.mp4 -n 3 --style neon \
+  --captions english --music ~/Music/bed.mp3 --instructions "Prefer audience reactions"
+```
+
+Whisper detects the spoken language. The default `--captions roman` displays Hindi as Roman-script Hinglish. Choose `native` for the transcript as spoken or `english` for translated captions. Claude Haiku processes only the selected words that need localization. Timings, emphasis and emoji cues stay attached to the source word slots. Localized labels are cached by text and mode.
+
+The default `-n auto` keeps up to eight non-overlapping moments scoring 75 or above, or the best available candidate if all score lower. Use `-n N` to request up to N clips. Selection considers comedy payoffs, laughter and strong reactions. For transcripts longer than an hour, it scores overlapping 20-minute windows and ranks the combined candidates. Changing count, length, selection model or instructions refreshes the picks and reuses the transcript.
+
+FFmpeg removes long pauses, vocal fillers and repeated “matlab” before face tracking. The edited audio, words and cut points share a 30 fps timeline. The camera follows the dominant face after it holds for over a second. Each clip opens with a 1.5-second hook card and uses word-by-word captions, emphasis zooms and locally synthesized sounds. Caption styles are `bold` (default), `clean` and `neon`. Optional music loops and ducks to 12% during speech.
+
+Run `(cd render && npx tsc --noEmit)` and `pipeline/.venv/bin/python -m unittest discover -s pipeline/tests` for offline checks. For final review, compare three frames per rendered MP4 with its matching `work/<job>/*.props.json` words. Extract a frame at a word midpoint with `ffmpeg -ss SECONDS -i CLIP.mp4 -frames:v 1 frame.png`.

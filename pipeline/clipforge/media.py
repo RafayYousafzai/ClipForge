@@ -46,3 +46,27 @@ def cut(src: Path, start: float, end: float, dst: Path) -> Path:
         check=True,
     )
     return dst
+
+
+def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path) -> None:
+    """Trim both streams on one 30fps clock. Seek once near the clip, even on long inputs."""
+    from .edit import FPS
+
+    origin = spans[0][0]
+    filters = ["[0:v]fps=30[base]"]
+    video_inputs = "".join(f"[vsrc{i}]" for i in range(len(spans)))
+    audio_inputs = "".join(f"[asrc{i}]" for i in range(len(spans)))
+    filters.extend([f"[base]split={len(spans)}{video_inputs}",
+                    f"[0:a]aresample=48000,asplit={len(spans)}{audio_inputs}"])
+    parts = []
+    for i, (start, end) in enumerate(spans):
+        a, b = start - origin, end - origin
+        filters.extend([f"[vsrc{i}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS[v{i}]",
+                        f"[asrc{i}]atrim=start_sample={a * 1600}:end_sample={b * 1600},asetpts=PTS-STARTPTS[a{i}]"])
+        parts.append(f"[v{i}][a{i}]")
+    filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=1[v][a]")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(origin / FPS),
+                    "-t", str((spans[-1][1] - origin + 2) / FPS), "-i", str(src),
+                    "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)], check=True)

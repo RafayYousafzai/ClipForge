@@ -1,4 +1,4 @@
-export type Word = {text: string; start: number; end: number};
+export type Word = {text: string; start: number; end: number; marked?: boolean; emoji?: string};
 
 export type ClipProps = {
   videoSrc: string;
@@ -9,4 +9,7 @@ export type ClipProps = {
   words: Word[];
   hook: string;
   emphasis: string[];
+  cutFrames?: number[];
+  style?: 'bold' | 'clean' | 'neon';
+  musicSrc?: string | null;
 };

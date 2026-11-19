@@ -33,6 +33,8 @@ def _track_frames(cap: cv2.VideoCapture, sample_fps: float) -> list[dict]:
     det = cv2.FaceDetectorYN.create(str(MODEL_PATH), "", (dw, dh), score_threshold=0.7)
 
     raw: list[tuple[float, float | None]] = []
+    target = challenger = None
+    since = 0.0
     i = 0
     while True:
         ok = cap.grab()
@@ -46,9 +48,24 @@ def _track_frames(cap: cv2.VideoCapture, sample_fps: float) -> list[dict]:
             _, faces = det.detect(small)
             x = None
             if faces is not None and len(faces):
-                # biggest face = most likely the speaker
+                # Use face area as the dominance signal. Hold a challenger for a full second.
                 f = max(faces, key=lambda f: f[2] * f[3])
-                x = (f[0] + f[2] / 2) / dw
+                centers = [(face[0] + face[2] / 2) / dw for face in faces]
+                dominant = (f[0] + f[2] / 2) / dw
+                if target is None or abs(dominant - target) < 0.10:
+                    target, challenger = dominant, None
+                else:
+                    nearest = min(centers, key=lambda cx: abs(cx - target))
+                    if abs(nearest - target) < 0.10:
+                        target = nearest
+                    if challenger is None or abs(dominant - challenger) >= 0.10:
+                        since = i / fps
+                    challenger = dominant
+                    if i / fps - since > 1:
+                        target, challenger = dominant, None
+                x = target
+            else:
+                challenger = None
             raw.append((i / fps, x))
         i += 1
     return _smooth(raw)
