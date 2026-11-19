@@ -161,7 +161,10 @@ class JobQueue:
             job = self.get(job_id)
             if job["status"] not in ("awaiting_choice", "done"):
                 raise HTTPException(409, "Wait for this job to finish before rendering.")
-            job["render_options"] = {k: v for k, v in (render or {}).items() if v}
+            render = {k: v for k, v in (render or {}).items() if v}
+            if render.get("captions") == "auto":
+                render["captions"] = "roman"  # roman = native language's Latin script; English stays English
+            job["render_options"] = render
             available = {c["index"] for c in job["candidates"]}
             if not indices or len(indices) != len(set(indices)) or not available.issuperset(indices):
                 raise HTTPException(422, "Choose one or more distinct candidate ranks from this job.")

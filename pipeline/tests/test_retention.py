@@ -93,7 +93,7 @@ class RetentionTest(unittest.TestCase):
                     wav.writeframes(second.to_bytes(2, "little") * 16000)
             for last_hi, expected in [(-0.1, ("hi", True)), (-0.5, ("en", False))]:
                 # The first window favors Hindi by mean score, the second favors English.
-                scores = [[-0.4], [-0.3, -0.3], [-0.1], [-4], [-0.5], [last_hi]]
+                scores = [[-0.5], [-0.3, -0.3], [-0.1], [-4], [-0.5], [last_hi]]
                 whisper = Mock()
                 whisper.transcribe.side_effect = [
                     {"segments": [{"avg_logprob": score} for score in window]} for window in scores

@@ -14,23 +14,47 @@ MODEL = "mlx-community/whisper-large-v3-turbo"
 
 
 def decode_score(samples: np.ndarray, language: str) -> float:
+    """Mean log-probability of a forced-language decode, heavily penalised when the
+    output is hallucinated (repetition loops, wrong script) — e.g. English speech
+    forced into Hindi yields 'पर पर पर…', which Whisper scores deceptively high."""
     import mlx_whisper
 
     result = mlx_whisper.transcribe(
         samples, path_or_hf_repo=MODEL, language=language, task="transcribe",
         word_timestamps=False, verbose=None, condition_on_previous_text=False,
     )
-    scores = [segment["avg_logprob"] for segment in result["segments"]]
-    return sum(scores) / len(scores) if scores else float("-inf")
+    segments = result["segments"]
+    if not segments:
+        return float("-inf")
+    score = sum(s["avg_logprob"] for s in segments) / len(segments)
+    has_text = any("text" in s for s in segments)
+    words = " ".join(s.get("text", "") for s in segments).split()
+    if has_text and language != "en":
+        # Forced non-English decodes of English speech / game audio / music come out as
+        # loops ("इसकी इसकी इसकी…") or a word or two. That is no evidence for the language.
+        if len(words) < 3 or len(set(words)) / len(words) < 0.5:
+            return float("-inf")
+    if len(words) >= 8 and len(set(words)) / len(words) < 0.45:
+        score -= 2.0  # repetition loop = hallucination
+    if any(s.get("compression_ratio", 0) > 2.4 for s in segments):
+        score -= 1.0
+    if language == "hi":
+        text = "".join(words)
+        devanagari = sum("\u0900" <= ch <= "\u097f" for ch in text)
+        if text and devanagari / len(text) < 0.3:
+            score -= 1.0  # "Hindi" decode came out mostly Latin: it is really English
+    return score
 
 
 def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
     if cache.exists():
         decision = json.loads(cache.read_text())
-        return decision["language"], decision["mixed"]
+        # Old (v1) caches are trusted except "hi", which v1 often got wrong on English speech.
+        if decision.get("v") == 2 or decision["language"] != "hi" or "audio_samples_unavailable" in decision:
+            return decision["language"], decision["mixed"]
 
     window = 30 * 16000
-    hi_wins = 0
+    hi_wins = informative = 0
     with wave.open(str(audio), "rb") as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM16 audio")
@@ -40,13 +64,18 @@ def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
             wav.setpos(max(0, min(start, length - window)))
             samples = np.frombuffer(wav.readframes(window), dtype="<i2").astype(np.float32) / 32768
             english = decode_score(samples, "en")
-            if decode_score(samples, "hi") > english:
+            hindi = decode_score(samples, "hi")
+            if hindi == float("-inf"):
+                continue  # Hindi decode was a hallucination: this window says nothing about Hindi
+            informative += 1
+            # Hindi must clearly beat English; ties and near-ties go to English.
+            if hindi > english + 0.15:
                 hi_wins += 1
 
-    language = "hi" if hi_wins >= 2 else "en"
-    mixed = hi_wins == 2
+    language = "hi" if informative and hi_wins * 2 >= informative else "en"
+    mixed = language == "hi" and hi_wins < informative
     with NamedTemporaryFile("w", dir=cache.parent, delete=False) as pending:
-        json.dump({"language": language, "mixed": mixed}, pending)
+        json.dump({"language": language, "mixed": mixed, "v": 2}, pending)
     Path(pending.name).replace(cache)
     return language, mixed
 

@@ -347,11 +347,7 @@ export default function App() {
         const init = { signal: controller.signal }
         const history = await read<Job[]>('/api/jobs', init)
         if (controller.signal.aborted) return
-        setJobs(history.filter(item => {
-          if (sessionJobs.current.has(item.id)) return true
-          try { return localStorage.getItem('clipforge:job:' + item.id) === '1' }
-          catch { return false }
-        }))
+        setJobs(history)  // shared workspace: everyone sees every job (per-user accounts later)
         setLoaded(true)
         const exists = history.some(item => item.id === id)
         const detail = exists ? await read<Detail>(`/api/jobs/${id}`, init) : null

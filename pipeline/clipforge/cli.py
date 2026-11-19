@@ -220,6 +220,8 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     gaming = content == "gaming"
     if args.lang and not re.fullmatch("[a-z]{2,3}", args.lang):
         raise ValueError("--lang must be a lowercase Whisper language code")
+    if not args.lang and args.captions == "english":
+        args.lang = "en"  # English captions: always use a real English transcript
     language, mixed = args.lang or "en", False
     detection = work / "language-decision.json"
     try:

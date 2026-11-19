@@ -248,11 +248,15 @@ def action_crop(samples: list[Sample], box: Box | None) -> dict:
         weights = np.array([np.sum(b, dtype=float) for b in np.array_split(
             np.where(motion > 8, motion, 0), min(9, motion.shape[1]), axis=1)])
         if weights.sum() > .15 * motion.size:
+            # Third-person games keep the player near the centre; side motion (traffic,
+            # scenery, HUD) must not drag the crop off the character. Only drift a little
+            # toward strongly dominant action, and never far from centre.
             target = .5
-            if weights.max() > 1.5 * weights.mean():
+            if weights.max() > 2.5 * weights.mean():
                 target = (int(weights.argmax()) + .5) / len(weights)
-            if abs(target - focus) > .09:
-                focus += .32 * (target - focus)
+            target = min(.6, max(.4, .5 + .5 * (target - .5)))
+            if abs(target - focus) > .06:
+                focus += .2 * (target - focus)
             third = len(weights) // 3
             central.append(weights[third:len(weights) - third].sum() / weights.sum())
         points.append({"t": sample.time, "cropX": round(focus, 5)})
