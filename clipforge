@@ -38,7 +38,7 @@ case "$command" in
     : > "$tunnel_log"
     public=""
     # 1) Cloudflare quick tunnel
-    if command -v cloudflared >/dev/null; then
+    if [[ "${USE_CLOUDFLARE:-0}" == 1 ]] && command -v cloudflared >/dev/null; then
       nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "$url" >> "$tunnel_log" 2>&1 < /dev/null &
       echo $! > "$root/work/tunnel.pid"
       for ((i=0; i<150; i++)); do
