@@ -5,7 +5,9 @@ root="$(cd "$(dirname "$0")" && pwd)"
 python="$root/pipeline/.venv/bin/python"
 pidfile="$root/work/server.pid"
 logfile="$root/work/server.log"
-url="http://127.0.0.1:7860"
+port="${CLIPFORGE_PORT:-7861}"
+https_port="${CLIPFORGE_HTTPS_PORT:-8443}"
+url="http://127.0.0.1:$port"
 command="${1:-}"
 
 serving() {
@@ -57,8 +59,8 @@ case "$command" in
     public=""
     # 0) Tailscale Funnel: permanent URL (preferred when available)
     TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
-    if [[ -x "$TS" ]] && "$TS" funnel --bg 7860 >/dev/null 2>&1; then
-      public=$("$TS" funnel status 2>/dev/null | grep -oE 'https://[a-z0-9.-]+\.ts\.net' | head -1 || true)
+    if [[ -x "$TS" ]] && "$TS" funnel --bg --https="$https_port" "$port" >/dev/null 2>&1; then
+      public=$("$TS" funnel status 2>/dev/null | grep -oE "https://[a-z0-9.-]+\.ts\.net:$https_port" | head -1 || true)
     fi
     # 1) Cloudflare quick tunnel
     if [[ -z "$public" && "${USE_CLOUDFLARE:-0}" == 1 ]] && command -v cloudflared >/dev/null; then
@@ -76,7 +78,7 @@ case "$command" in
     if [[ -z "$public" ]]; then
       : > "$tunnel_log"
       nohup ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
-        -R "80:127.0.0.1:7860" nokey@localhost.run >> "$tunnel_log" 2>&1 < /dev/null &
+        -R "80:127.0.0.1:$port" nokey@localhost.run >> "$tunnel_log" 2>&1 < /dev/null &
       echo $! > "$root/work/tunnel.pid"
       for ((i=0; i<150; i++)); do
         public=$(grep -oE 'https://[a-z0-9]+\.app\.lhr\.life' "$tunnel_log" | tail -1 || true)
@@ -93,7 +95,7 @@ case "$command" in
     if [[ "${CLIPFORGE_LAUNCHD:-0}" == 1 ]]; then
       # launchd owns the actual server PID and restarts the sharing session if it exits.
       echo "$$" > "$pidfile"
-      exec "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port 7860
+      exec "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port "$port"
     fi
     echo "Username:   clips"
     echo "Password:   $(cat "$pwfile")"
@@ -106,7 +108,7 @@ case "$command" in
       echo "ClipForge is running at $url (PID $pid)"
     else
       cd "$root"
-      nohup "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port 7860 >> "$logfile" 2>&1 < /dev/null &
+      nohup "$python" -m uvicorn clipforge.server:app --app-dir "$root/pipeline" --host 127.0.0.1 --port "$port" >> "$logfile" 2>&1 < /dev/null &
       pid=$!
       ready=false
       for ((i=0; i<100; i++)); do
