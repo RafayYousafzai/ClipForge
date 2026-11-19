@@ -9,10 +9,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import media, reframe, transcribe
+from . import media, reframe, signals, transcribe
 from .captions import localize
 from .edit import FPS, edit_words, token
-from .select_clips import prepare_clips, select_clips
+from .select_clips import prepare_clips, review_clips, select_clips
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
@@ -45,6 +45,7 @@ def main() -> None:
     ap.add_argument("--captions", choices=["roman", "native", "english"], default="roman")
     ap.add_argument("--lang", help="Whisper language code, e.g. hi or en")
     ap.add_argument("--debug-frames", action="store_true", help="write annotated layout previews")
+    ap.add_argument("--cold-open", action="store_true", help="preview a strong payoff before the story")
     ap.add_argument("--no-jumpcuts", action="store_true")
     ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
     ap.add_argument("--music", type=Path)
@@ -95,26 +96,31 @@ def main() -> None:
         ensure_audio()
     log(f"  language: {language}")
     words = transcribe.transcribe(audio, cache, language)
-    audio.unlink(missing_ok=True)
     log(f"  {len(words)} words")
 
     if not words:
+        audio.unlink(missing_ok=True)
         ap.exit(message="No speech detected. No clips to render.\n")
 
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
-    settings = [4, language, mixed, count, args.min, args.max, args.model, args.instructions]
+    settings = [5, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions]
     cached = json.loads(picks_file.read_text()) if picks_file.exists() and not args.reselect else {}
     if isinstance(cached, dict) and cached.get("settings") == settings:
         clips = cached["clips"]
     else:
+        ensure_audio()
+        reactions = signals.detect_reactions(audio, words)
+        audio.unlink()
         log(f"asking Claude ({args.model}) to select moments...")
         candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions,
-                                  hinglish=language == "hi" or mixed)
-        clips = prepare_clips(candidates, words, info["duration"], count)
+                                  hinglish=language == "hi" or mixed, reactions=reactions)
+        reviewed = review_clips(candidates, words, reactions, args.model, args.cold_open, args.min, args.max)
+        clips = prepare_clips(reviewed, words, info["duration"], count, reactions)
         pending = picks_file.with_suffix(".tmp")
         pending.write_text(json.dumps({"settings": settings, "clips": clips}, indent=2))
         pending.replace(picks_file)
+    audio.unlink(missing_ok=True)
     for i, c in enumerate(clips, 1):
         log(f"  #{i} [{c['score']}] {c['start']:.1f}-{c['end']:.1f}s  \"{c['hook']}\" — {c['reason']}")
     if args.select_only or not clips:
@@ -140,8 +146,9 @@ def main() -> None:
             cut_path = run_dir / f"{name}.mp4"
             silence = [] if args.no_jumpcuts else media.detect_silence(src, c["start"], c["end"])
             spans, original = edit_words(words, c["start"], c["end"], silence,
-                                         english=language == "en" and not mixed)
+                                         english=language == "en" and not mixed, teaser=c.get("teaser"))
             media.cut_edits(src, spans, cut_path)
+            cut_info = media.probe(cut_path)
 
             clip_words = localize(original, args.captions, work)
             emphasis = {token(e) for e in c["emphasis"]}
@@ -168,8 +175,8 @@ def main() -> None:
                                     work / "debug" if args.debug_frames else None)
             props = {
                 "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
-                "srcWidth": info["width"],
-                "srcHeight": info["height"],
+                "srcWidth": cut_info["width"],
+                "srcHeight": cut_info["height"],
                 "durationSec": total_frames / FPS,
                 "cutFrames": cut_frames,
                 "style": args.style,

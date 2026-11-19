@@ -3,6 +3,8 @@ import json
 import math
 import subprocess
 
+from .edit import FPS
+from .signals import Reaction
 from .transcribe import to_timed_lines
 
 SCHEMA = {
@@ -48,6 +50,8 @@ Rules for a great clip:
 - Fully self-contained: a viewer with zero context understands it. No dangling "as I said earlier".
 - Has a payoff: an insight, punchline, answer or emotional peak. End right after the payoff.
 - Start at the beginning of a sentence; end at the end of a sentence.
+- Audience markers are inferred from audio. Laughs and applause are strong evidence of a great moment.
+  Aim to end 0.5–1.5 seconds into the reaction after a payoff.
 - Prefer laughter, punchlines in comedy, controversy, and strong reactions.
 - Clips must not overlap. Mark the 2-4 strongest beats with one literal source word and one emoji each.
 - In reaction_moments give absolute source timestamps in seconds for punchlines or laughter
@@ -86,26 +90,74 @@ def ask_claude(prompt: str, schema: dict, model: str) -> dict:
     return data
 
 
+def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float) -> str:
+    lines = []
+    index = 0
+    for start, end in reactions:
+        if end <= lo or start >= hi:
+            continue
+        start, end = max(lo, start), min(hi, end)
+        first = index
+        while index < len(words) and words[index]["start"] < start:
+            index += 1
+        if first < index:
+            lines.append(to_timed_lines(words[first:index]))
+        lines.append(f"[{start:.1f}] (LIKELY AUDIENCE REACTION {end - start:.1f}s)")
+    if index < len(words):
+        lines.append(to_timed_lines(words[index:]))
+    return "\n".join(lines)
+
+
+def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reaction],
+                 model: str, cold_open: bool, min_len: int, max_len: int) -> list[dict]:
+    number = {"type": "number"}
+    bounds = {"start": number, "end": number}
+    properties = {**bounds, "keep": {"type": "boolean"}}
+    teaser_request = ""
+    if cold_open:
+        properties["teaser"] = {"anyOf": [{"type": "null"}, {"type": "object",
+            "properties": bounds, "required": list(bounds)}]}
+        teaser_request = ("For a strong punchline, return teaser with the absolute start and end "
+                          "of a complete 1.5–2.5s payoff line within the tightened story. Otherwise return null.")
+    schema = {"type": "object", "properties": properties, "required": list(properties)}
+    reviewed = []
+    for pick in candidates:
+        lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
+        context = [w for w in words if lo <= w["start"] < hi]
+        prompt = (f"Tighten this candidate ({pick['start']} to {pick['end']} seconds): {pick['title']}. "
+                  "Start on the first line that hooks. Drop setup the viewer doesn't need. "
+                  "End right after the payoff, about 0.5–1.5s into any audience reaction. "
+                  f"Aim for {min_len}–{max_len}s. Return absolute source seconds for start and end, "
+                  f"and keep=true only if the clip is genuinely great. {teaser_request}\n"
+                  + marked_transcript(context, reactions, lo, hi))
+        edit = ask_claude(prompt, schema, model)
+        if edit["keep"] and lo <= edit["start"] < edit["end"] <= hi:
+            reviewed.append({**pick, "start": edit["start"], "end": edit["end"],
+                             "teaser": edit.get("teaser") if cold_open else None})
+    return reviewed
+
+
 def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
-                 model: str, instructions: str, *, hinglish: bool = False) -> list[dict]:
+                 model: str, instructions: str, *, hinglish: bool = False,
+                 reactions: list[Reaction] | None = None) -> list[dict]:
     end = max(w["end"] for w in words)
-    windows = [words]
+    windows = [(words, 0, math.inf)]
     if end > 3600:
         overlap = max(90, max_len + 5)
         width = max(1200, 2 * overlap)
         windows = []
         start = 0
         while start < end:
-            windows.append([w for w in words if start <= w["start"] < start + width])
+            windows.append(([w for w in words if start <= w["start"] < start + width], start, start + width))
             if start + width >= end:
                 break
             start += width - overlap
     picks = []
-    for window in windows:
+    for window, lo, hi in windows:
         if not window:
             continue
         prompt = PROMPT.format(count=f"the {n} best moments" if n else "all viable candidates",
-                               min_len=min_len, max_len=max_len, transcript=to_timed_lines(window),
+                               min_len=min_len, max_len=max_len, transcript=marked_transcript(window, reactions or [], lo, hi),
                                language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
                                                   if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
@@ -140,12 +192,28 @@ def snap_to_words(clip: dict, words: list[dict], duration: float, pad: float = 0
             "end": min(end + max(0, pad) + 0.25, right)}
 
 
-def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int | None) -> list[dict]:
+def prepare_clips(picks: list[dict], words: list[dict], duration: float, limit: int | None,
+                  reactions: list[Reaction] | None = None) -> list[dict]:
     selected: list[dict] = []
     for pick in sorted(picks, key=lambda c: -c["score"]):
         if limit is None and selected and pick["score"] < 75:
             break
         clip = snap_to_words(pick, words, duration)
+        # Keep the editor's endpoint inside wordless applause, even across a long gap.
+        target = pick["end"]
+        if any(lo <= target <= hi for lo, hi in reactions or ()):
+            crossing = [w["end"] for w in words if w["start"] < target < w["end"]]
+            clip["end"] = min(duration, max([target, *crossing]))
+        if clip["end"] <= clip["start"]:
+            continue
+        if teaser := clip.get("teaser"):
+            line = [w for w in words if w["start"] < teaser["end"] and w["end"] > teaser["start"]]
+            clip["teaser"] = None
+            if line:
+                lo, hi = min(w["start"] for w in line), max(w["end"] for w in line)
+                frames = math.ceil(hi * FPS) - math.floor(lo * FPS)
+                if clip["start"] < lo < hi <= clip["end"] and 1.5 * FPS <= frames <= 2.5 * FPS:
+                    clip["teaser"] = {"start": lo, "end": hi}
         if any(clip["start"] < other["end"] and other["start"] < clip["end"] for other in selected):
             continue
         selected.append(clip)

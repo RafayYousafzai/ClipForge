@@ -11,7 +11,7 @@ def token(text: str) -> str:
 
 
 def edit_words(words: list[dict], start: float, end: float, silence: list[tuple[float, float]],
-               *, english: bool) -> tuple[list[Span], list[dict]]:
+               *, english: bool, teaser: dict | None = None) -> tuple[list[Span], list[dict]]:
     spoken = sorted(({**w, "start": max(start, w["start"]), "end": min(end, w["end"])}
                      for w in words if max(start, w["start"]) < min(end, w["end"])),
                     key=lambda w: w["start"])
@@ -72,4 +72,11 @@ def edit_words(words: list[dict], start: float, end: float, silence: list[tuple[
             index += 1
         delta = (offset - spans[index][0]) / FPS
         mapped.append({**w, "start": round(w["start"] + delta, 6), "end": round(w["end"] + delta, 6)})
+    if teaser:
+        intro, captions = edit_words(words, teaser["start"], teaser["end"], [], english=False)
+        shift = (intro[0][1] - intro[0][0]) / FPS
+        for w in mapped:
+            for edge in ("start", "end"):
+                w[edge] = round(w[edge] + shift, 6)
+        return intro + spans, captions + mapped
     return spans, mapped

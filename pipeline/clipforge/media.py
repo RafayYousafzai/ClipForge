@@ -71,7 +71,8 @@ def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path) -> None:
     """Trim both streams on one 30fps clock. Seek once near the clip, even on long inputs."""
     from .edit import FPS
 
-    origin = spans[0][0]
+    origin = min(start for start, _ in spans)
+    last = max(end for _, end in spans)
     filters = ["[0:v]fps=30[base]"]
     video_inputs = "".join(f"[vsrc{i}]" for i in range(len(spans)))
     audio_inputs = "".join(f"[asrc{i}]" for i in range(len(spans)))
@@ -83,9 +84,13 @@ def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path) -> None:
         filters.extend([f"[vsrc{i}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS[v{i}]",
                         f"[asrc{i}]atrim=start_sample={a * 1600}:end_sample={b * 1600},asetpts=PTS-STARTPTS[a{i}]"])
         parts.append(f"[v{i}][a{i}]")
-    filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=1[v][a]")
+    enhance = probe(src)["height"] < 1080
+    output = "[joined]" if enhance else "[v]"
+    filters.append("".join(parts) + f"concat=n={len(parts)}:v=1:a=1{output}[a]")
+    if enhance:
+        filters.append("[joined]scale=-2:1080:flags=lanczos,hqdn3d=1:1:2:2,unsharp=5:5:0.8[v]")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(origin / FPS),
-                    "-t", str((spans[-1][1] - origin + 2) / FPS), "-i", str(src),
+                    "-t", str((last - origin + 2) / FPS), "-i", str(src),
                     "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)], check=True)
