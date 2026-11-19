@@ -1,0 +1,1325 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#111111" />
+    <title>Jobs · ClipForge</title>
+    <style>
+      :root {
+        --bg: #111111;
+        --surface: #161616;
+        --surface-hover: #1b1b1b;
+        --border: #222222;
+        --text: #f2f2f2;
+        --muted: #8a8a8a;
+        --accent: #ffe600;
+        --accent-dim: rgba(255, 230, 0, 0.12);
+        --radius: 14px;
+        --font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font);
+        font-size: 15px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .wrap {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 28px 20px 64px;
+      }
+
+      /* Header */
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 24px;
+      }
+
+      .title-group {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 26px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+      }
+
+      .live-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--muted);
+        user-select: none;
+      }
+
+      .live-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 0 0 rgba(255, 230, 0, 0.55);
+        animation: pulse 2.2s ease-out infinite;
+      }
+
+      .live-pill.offline .live-dot {
+        background: var(--muted);
+        animation: none;
+        box-shadow: none;
+      }
+
+      @keyframes pulse {
+        0% {
+          box-shadow: 0 0 0 0 rgba(255, 230, 0, 0.5);
+        }
+        70% {
+          box-shadow: 0 0 0 7px rgba(255, 230, 0, 0);
+        }
+        100% {
+          box-shadow: 0 0 0 0 rgba(255, 230, 0, 0);
+        }
+      }
+
+      .header-meta {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        font-size: 13px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      .clips-total {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 11px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .clips-total strong {
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      .back-link {
+        color: var(--muted);
+        transition: color 0.15s ease;
+      }
+
+      .back-link:hover {
+        color: var(--text);
+      }
+
+      /* Stat tiles */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+        margin-bottom: 32px;
+      }
+
+      .stat-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .stat-label {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--muted);
+        letter-spacing: 0.01em;
+      }
+
+      .stat-value {
+        font-size: 28px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .stat-value.accent {
+        color: var(--accent);
+      }
+
+      .stat-sub {
+        font-size: 12px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        min-height: 16px;
+      }
+
+      /* Sections */
+      .section {
+        margin-bottom: 32px;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 12px;
+        gap: 12px;
+      }
+
+      .section-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text);
+        letter-spacing: 0.01em;
+      }
+
+      .section-count {
+        font-size: 12px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Active cards */
+      .active-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .active-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        transition: background-color 0.15s ease;
+      }
+
+      .active-card:hover {
+        background: var(--surface-hover);
+      }
+
+      .active-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 14px;
+      }
+
+      .active-title-wrap {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .active-name {
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .active-stage-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .stage-tag {
+        color: var(--accent);
+        font-weight: 500;
+      }
+
+      .stage-sep {
+        opacity: 0.4;
+      }
+
+      .stage-msg {
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 560px;
+      }
+
+      .active-right {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        flex-shrink: 0;
+      }
+
+      .elapsed {
+        font-size: 13px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .open-link {
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text);
+        padding: 5px 10px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+        transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+      }
+
+      .open-link:hover {
+        color: var(--accent);
+        border-color: rgba(255, 230, 0, 0.35);
+        background: var(--accent-dim);
+      }
+
+      .progress-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .progress-track {
+        flex: 1;
+        height: 6px;
+        border-radius: 999px;
+        background: #222222;
+        overflow: hidden;
+      }
+
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: var(--accent);
+        transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .progress-pct {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        min-width: 34px;
+        text-align: right;
+      }
+
+      /* Recent table card */
+      .table-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+      }
+
+      .recent-table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+      }
+
+      .recent-table th {
+        text-align: left;
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .recent-table td {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+        font-size: 14px;
+        vertical-align: middle;
+      }
+
+      .recent-table tbody tr:last-child td {
+        border-bottom: none;
+      }
+
+      .recent-table tbody tr {
+        transition: background-color 0.12s ease;
+      }
+
+      .recent-table tbody tr:hover {
+        background: var(--surface-hover);
+      }
+
+      .col-name {
+        width: auto;
+      }
+
+      .col-status {
+        width: 142px;
+      }
+
+      .col-clips {
+        width: 76px;
+        text-align: right;
+      }
+
+      .col-created {
+        width: 110px;
+        text-align: right;
+      }
+
+      .col-open {
+        width: 84px;
+        text-align: right;
+      }
+
+      .recent-table th.col-clips,
+      .recent-table th.col-created,
+      .recent-table th.col-open {
+        text-align: right;
+      }
+
+      .cell-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 500;
+      }
+
+      .cell-clips,
+      .cell-created {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        font-size: 13px;
+        white-space: nowrap;
+      }
+
+      .cell-open a {
+        font-size: 13px;
+        color: var(--muted);
+        font-weight: 500;
+        transition: color 0.15s ease;
+        white-space: nowrap;
+      }
+
+      .cell-open a:hover {
+        color: var(--accent);
+      }
+
+      /* Status pills */
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.3;
+        white-space: nowrap;
+        background: #1d1d1d;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+
+      .pill-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+        opacity: 0.9;
+      }
+
+      .pill.status-running,
+      .pill.status-rendering {
+        color: var(--accent);
+        background: var(--accent-dim);
+        border-color: rgba(255, 230, 0, 0.22);
+      }
+
+      .pill.status-awaiting_choice {
+        color: var(--accent);
+        background: transparent;
+        border-color: rgba(255, 230, 0, 0.38);
+      }
+
+      .pill.status-queued {
+        color: var(--text);
+        background: #1e1e1e;
+        border-color: #2b2b2b;
+      }
+
+      .pill.status-done {
+        color: #c8c8c8;
+        background: #1c1c1c;
+        border-color: #282828;
+      }
+
+      .pill.status-done .pill-dot {
+        background: #7ad98c;
+      }
+
+      .pill.status-error,
+      .pill.status-interrupted {
+        color: #d98282;
+        background: rgba(217, 130, 130, 0.08);
+        border-color: rgba(217, 130, 130, 0.22);
+      }
+
+      .pill.status-cancelled {
+        color: var(--muted);
+        background: #181818;
+        border-color: var(--border);
+      }
+
+      /* Empty state */
+      .empty-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 28px 20px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      /* Responsive (phone friendly) */
+      @media (max-width: 720px) {
+        .wrap {
+          padding: 20px 14px 48px;
+        }
+
+        .header {
+          flex-wrap: wrap;
+          gap: 10px;
+        }
+
+        .stats {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px;
+          margin-bottom: 24px;
+        }
+
+        .stat-card {
+          padding: 14px;
+        }
+
+        .stat-value {
+          font-size: 24px;
+        }
+
+        .active-card {
+          padding: 14px;
+        }
+
+        .active-top {
+          flex-direction: column;
+          gap: 10px;
+        }
+
+        .active-right {
+          width: 100%;
+          justify-content: space-between;
+        }
+
+        .stage-msg {
+          max-width: 100%;
+          white-space: normal;
+        }
+
+        .recent-table thead {
+          display: none;
+        }
+
+        .recent-table,
+        .recent-table tbody,
+        .recent-table tr,
+        .recent-table td {
+          display: block;
+          width: 100%;
+        }
+
+        .recent-table tbody tr {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px 12px;
+          padding: 13px 14px;
+          border-bottom: 1px solid var(--border);
+        }
+
+        .recent-table tbody tr:last-child {
+          border-bottom: none;
+        }
+
+        .recent-table td {
+          padding: 0;
+          border: none;
+          text-align: left !important;
+        }
+
+        .recent-table td.cell-name {
+          flex: 1 1 calc(100% - 76px);
+          min-width: 0;
+        }
+
+        .recent-table td.cell-open {
+          flex: 0 0 auto;
+          margin-left: auto;
+          text-align: right !important;
+        }
+
+        .recent-table td.cell-status,
+        .recent-table td.cell-clips,
+        .recent-table td.cell-created {
+          display: inline-flex;
+          align-items: center;
+          width: auto;
+        }
+
+        .recent-table td.cell-status {
+          order: 3;
+        }
+
+        .recent-table td.cell-clips {
+          order: 4;
+        }
+
+        .recent-table td.cell-clips::before {
+          content: "Clips: ";
+          color: var(--muted);
+          margin-right: 4px;
+        }
+
+        .recent-table td.cell-created {
+          order: 5;
+          margin-left: auto;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="header">
+        <div class="title-group">
+          <h1>Jobs</h1>
+          <span id="live-pill" class="live-pill" aria-live="polite">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">live</span>
+          </span>
+        </div>
+        <div class="header-meta">
+          <span class="clips-total" title="Total clips rendered across completed jobs">
+            <strong id="total-clips">—</strong>
+            <span>clips made</span>
+          </span>
+          <a class="back-link" href="/">Studio</a>
+        </div>
+      </header>
+
+      <section class="stats" aria-label="Job summary">
+        <div class="stat-card">
+          <span class="stat-label">Running now</span>
+          <span id="stat-running" class="stat-value accent">0</span>
+          <span id="stat-running-sub" class="stat-sub"></span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Waiting for pick</span>
+          <span id="stat-waiting" class="stat-value">0</span>
+          <span class="stat-sub">Needs clip selection</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Done</span>
+          <span id="stat-done" class="stat-value">0</span>
+          <span id="stat-done-sub" class="stat-sub">0 clips made</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Failed</span>
+          <span id="stat-failed" class="stat-value">0</span>
+          <span class="stat-sub">Error &amp; interrupted</span>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="active-heading">
+        <div class="section-head">
+          <h2 id="active-heading" class="section-title">Active</h2>
+          <span id="active-count" class="section-count"></span>
+        </div>
+        <div id="active-list" class="active-list"></div>
+        <div id="active-empty" class="empty-card">Loading jobs…</div>
+      </section>
+
+      <section class="section" aria-labelledby="recent-heading">
+        <div class="section-head">
+          <h2 id="recent-heading" class="section-title">Recent</h2>
+          <span id="recent-count" class="section-count"></span>
+        </div>
+        <div id="recent-card" class="table-card hidden">
+          <table class="recent-table">
+            <thead>
+              <tr>
+                <th class="col-name">Job</th>
+                <th class="col-status">Status</th>
+                <th class="col-clips">Clips</th>
+                <th class="col-created">Created</th>
+                <th class="col-open"></th>
+              </tr>
+            </thead>
+            <tbody id="recent-tbody"></tbody>
+          </table>
+        </div>
+        <div id="recent-empty" class="empty-card">Loading jobs…</div>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        const POLL_MS = 3000;
+        const RECENT_LIMIT = 20;
+        const ACTIVE_STATUSES = new Set(["running", "rendering", "queued", "awaiting_choice"]);
+        const RUNNING_STATUSES = new Set(["running", "rendering", "queued"]);
+        const FAILED_STATUSES = new Set(["error", "interrupted"]);
+
+        const STATUS_LABELS = {
+          queued: "Queued",
+          running: "Running",
+          awaiting_choice: "Waiting for pick",
+          rendering: "Rendering",
+          done: "Done",
+          error: "Error",
+          interrupted: "Interrupted",
+          cancelled: "Cancelled",
+        };
+
+        // Cached clip counts for done jobs (jobId -> number)
+        const doneClipsCache = new Map();
+        const doneFetchesInFlight = new Set();
+
+        // Keyed DOM element maps to update in-place without flicker
+        const activeCards = new Map();
+        const recentRows = new Map();
+
+        let hasLoadedOnce = false;
+        let pollTimer = null;
+
+        const el = {
+          livePill: document.getElementById("live-pill"),
+          liveLabel: document.getElementById("live-label"),
+          totalClips: document.getElementById("total-clips"),
+          statRunning: document.getElementById("stat-running"),
+          statRunningSub: document.getElementById("stat-running-sub"),
+          statWaiting: document.getElementById("stat-waiting"),
+          statDone: document.getElementById("stat-done"),
+          statDoneSub: document.getElementById("stat-done-sub"),
+          statFailed: document.getElementById("stat-failed"),
+          activeCount: document.getElementById("active-count"),
+          activeList: document.getElementById("active-list"),
+          activeEmpty: document.getElementById("active-empty"),
+          recentCount: document.getElementById("recent-count"),
+          recentCard: document.getElementById("recent-card"),
+          recentTbody: document.getElementById("recent-tbody"),
+          recentEmpty: document.getElementById("recent-empty"),
+        };
+
+        function setText(node, value) {
+          const str = String(value);
+          if (node.textContent !== str) {
+            node.textContent = str;
+          }
+        }
+
+        function parseTimestamp(val) {
+          if (val == null) return null;
+          if (typeof val === "number" && Number.isFinite(val)) {
+            return val < 1e12 ? val * 1000 : val;
+          }
+          if (typeof val === "string") {
+            const trimmed = val.trim();
+            if (!trimmed) return null;
+            if (/^\d+(\.\d+)?$/.test(trimmed)) {
+              const num = Number(trimmed);
+              return num < 1e12 ? num * 1000 : num;
+            }
+            const parsed = Date.parse(trimmed);
+            if (!Number.isNaN(parsed)) return parsed;
+          }
+          return null;
+        }
+
+        function formatElapsed(createdAt) {
+          const ts = parseTimestamp(createdAt);
+          if (ts == null) return "—";
+          const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+          if (diffSec < 60) return diffSec + "s";
+          const totalMin = Math.floor(diffSec / 60);
+          if (totalMin < 60) return totalMin + "m";
+          const totalHours = Math.floor(totalMin / 60);
+          const remMin = totalMin % 60;
+          if (totalHours < 24) {
+            return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`;
+          }
+          const days = Math.floor(totalHours / 24);
+          const remHours = totalHours % 24;
+          return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+        }
+
+        function formatRelative(createdAt) {
+          const ts = parseTimestamp(createdAt);
+          if (ts == null) return "—";
+          const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+          if (diffSec < 45) return "just now";
+          const min = Math.floor(diffSec / 60);
+          if (min < 60) return `${min}m ago`;
+          const hours = Math.floor(min / 60);
+          if (hours < 24) return `${hours}h ago`;
+          const days = Math.floor(hours / 24);
+          if (days < 30) return `${days}d ago`;
+          const months = Math.floor(days / 30);
+          if (months < 12) return `${months}mo ago`;
+          return `${Math.floor(months / 12)}y ago`;
+        }
+
+        function formatFullDate(createdAt) {
+          const ts = parseTimestamp(createdAt);
+          if (ts == null) return "";
+          return new Date(ts).toLocaleString();
+        }
+
+        function cleanName(rawName, fallbackId) {
+          const raw = typeof rawName === "string" ? rawName.trim() : "";
+          if (!raw) return fallbackId || "Untitled job";
+
+          // Detect YouTube URLs → "YouTube · <id>"
+          const ytMatch = raw.match(
+            /(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?(?:[^#\s]*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{6,15})/i
+          );
+          if (ytMatch && ytMatch[1]) {
+            return `YouTube · ${ytMatch[1]}`;
+          }
+
+          let name = raw;
+
+          // Strip protocol and www if another URL
+          name = name.replace(/^https?:\/\/(?:www\.)?/i, "");
+
+          // Strip common file extensions
+          name = name.replace(/\.(mp4|mov|mkv|webm|m4v|avi|flv|wmv|ts|m2ts|mp3|m4a|wav|aac|flac)$/i, "");
+
+          // Strip leading site prefixes like "YouTube - ", "[Twitch] ", "yt_", "twitch_"
+          name = name.replace(
+            /^(?:\[(?:youtube|yt|twitch|kick|vimeo|tiktok|twitter|x|instagram|ig)\]\s*|(?:youtube|yt|twitch|kick|vimeo|tiktok|twitter|x|instagram)\s*[-:|·_]\s*)/i,
+            ""
+          );
+
+          // Strip trailing bracketed/parenthesized IDs like [dQw4w9WgXcQ] or (123456789)
+          name = name.replace(/\s*[\[(][A-Za-z0-9_-]{6,36}[\])]\s*$/g, "");
+
+          // Strip trailing UUIDs or long hex/id suffixes preceded by - or _
+          name = name.replace(/[-_][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "");
+          name = name.replace(/[-_](?:[A-Za-z0-9]{11}|[0-9a-f]{12,32})$/i, "");
+
+          // Strip leading numeric/hex job ID prefixes like "1712345678_" or "a1b2c3d4-"
+          name = name.replace(/^(?:\d{8,14}|[0-9a-f]{8,})[-_]+/i, "");
+
+          // Replace underscores with spaces and normalize whitespace
+          name = name.replace(/_+/g, " ").replace(/\s+/g, " ").trim();
+          name = name.replace(/^[-:|·\s]+|[-:|·\s]+$/g, "").trim();
+
+          return name || raw || fallbackId || "Untitled job";
+        }
+
+        function formatStage(stage, status) {
+          const src = (stage || status || "").trim();
+          if (!src) return "Working";
+          if (STATUS_LABELS[src]) return STATUS_LABELS[src];
+          return src
+            .replace(/[_-]+/g, " ")
+            .replace(/\b\w/g, (c) => c.toUpperCase());
+        }
+
+        function clampPct(pct) {
+          if (typeof pct !== "number" || !Number.isFinite(pct)) return 0;
+          return Math.max(0, Math.min(100, Math.round(pct)));
+        }
+
+        function jobUrl(id) {
+          return `/job/${encodeURIComponent(id)}`;
+        }
+
+        async function fetchJson(path) {
+          const res = await fetch(location.origin + path, {
+            cache: "no-store",
+            credentials: "same-origin",
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.json();
+        }
+
+        function setLiveState(ok) {
+          el.livePill.classList.toggle("offline", !ok);
+          setText(el.liveLabel, ok ? "live" : "reconnecting");
+        }
+
+        function createActiveCard(job) {
+          const card = document.createElement("article");
+          card.className = "active-card";
+          card.dataset.jobId = job.id;
+
+          const top = document.createElement("div");
+          top.className = "active-top";
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "active-title-wrap";
+
+          const nameEl = document.createElement("div");
+          nameEl.className = "active-name";
+
+          const stageLine = document.createElement("div");
+          stageLine.className = "active-stage-line";
+
+          const stageTag = document.createElement("span");
+          stageTag.className = "stage-tag";
+
+          const stageSep = document.createElement("span");
+          stageSep.className = "stage-sep";
+          stageSep.textContent = "·";
+
+          const stageMsg = document.createElement("span");
+          stageMsg.className = "stage-msg";
+
+          stageLine.append(stageTag, stageSep, stageMsg);
+          titleWrap.append(nameEl, stageLine);
+
+          const right = document.createElement("div");
+          right.className = "active-right";
+
+          const elapsedEl = document.createElement("span");
+          elapsedEl.className = "elapsed";
+
+          const linkEl = document.createElement("a");
+          linkEl.className = "open-link";
+          linkEl.href = jobUrl(job.id);
+          linkEl.textContent = "Open →";
+
+          right.append(elapsedEl, linkEl);
+          top.append(titleWrap, right);
+
+          const progressRow = document.createElement("div");
+          progressRow.className = "progress-row";
+
+          const track = document.createElement("div");
+          track.className = "progress-track";
+
+          const fill = document.createElement("div");
+          fill.className = "progress-fill";
+          track.appendChild(fill);
+
+          const pctEl = document.createElement("span");
+          pctEl.className = "progress-pct";
+
+          progressRow.append(track, pctEl);
+          card.append(top, progressRow);
+
+          card._refs = {
+            nameEl,
+            stageTag,
+            stageSep,
+            stageMsg,
+            elapsedEl,
+            linkEl,
+            fill,
+            pctEl,
+          };
+
+          return card;
+        }
+
+        function updateActiveCard(card, job, detail) {
+          const r = card._refs;
+          const displayName = cleanName(job.name, job.id);
+          setText(r.nameEl, displayName);
+          if (r.nameEl.title !== (job.name || job.id)) {
+            r.nameEl.title = job.name || job.id;
+          }
+
+          const progress = detail && Array.isArray(detail.progress) ? detail.progress : [];
+          const current = progress.length > 0 ? progress[progress.length - 1] : null;
+
+          const stageText = formatStage(current && current.stage, job.status);
+          let msgText = (current && current.message) || "";
+          if (!msgText) {
+            if (job.status === "queued") msgText = "Waiting in queue";
+            else if (job.status === "awaiting_choice") msgText = "Ready for clip selection";
+            else if (job.status === "rendering") msgText = "Rendering selected clips";
+            else msgText = "Processing";
+          }
+          if (current && current.clip != null && !msgText.toLowerCase().includes("clip")) {
+            msgText = `Clip ${current.clip} — ${msgText}`;
+          }
+
+          setText(r.stageTag, stageText);
+          setText(r.stageMsg, msgText);
+          r.stageSep.classList.toggle("hidden", !msgText);
+
+          const pct = current && typeof current.pct === "number"
+            ? clampPct(current.pct)
+            : job.status === "awaiting_choice"
+              ? 100
+              : 0;
+
+          const widthVal = `${pct}%`;
+          if (r.fill.style.width !== widthVal) {
+            r.fill.style.width = widthVal;
+          }
+          setText(r.pctEl, widthVal);
+
+          setText(r.elapsedEl, formatElapsed(job.created_at));
+          const fullDate = formatFullDate(job.created_at);
+          if (fullDate && r.elapsedEl.title !== `Started ${fullDate}`) {
+            r.elapsedEl.title = `Started ${fullDate}`;
+          }
+        }
+
+        function renderActive(activeJobs, detailsById) {
+          setText(el.activeCount, activeJobs.length > 0 ? `${activeJobs.length}` : "");
+
+          if (activeJobs.length === 0) {
+            el.activeList.classList.add("hidden");
+            el.activeEmpty.classList.remove("hidden");
+            setText(el.activeEmpty, "No active jobs right now.");
+            for (const [id, card] of activeCards) {
+              card.remove();
+              activeCards.delete(id);
+            }
+            return;
+          }
+
+          el.activeList.classList.remove("hidden");
+          el.activeEmpty.classList.add("hidden");
+
+          const keepIds = new Set(activeJobs.map((j) => j.id));
+          for (const [id, card] of activeCards) {
+            if (!keepIds.has(id)) {
+              card.remove();
+              activeCards.delete(id);
+            }
+          }
+
+          activeJobs.forEach((job, idx) => {
+            let card = activeCards.get(job.id);
+            if (!card) {
+              card = createActiveCard(job);
+              activeCards.set(job.id, card);
+            }
+            updateActiveCard(card, job, detailsById.get(job.id));
+
+            const currentAtIdx = el.activeList.children[idx];
+            if (currentAtIdx !== card) {
+              el.activeList.insertBefore(card, currentAtIdx || null);
+            }
+          });
+        }
+
+        function createRecentRow(job) {
+          const tr = document.createElement("tr");
+          tr.dataset.jobId = job.id;
+
+          const tdName = document.createElement("td");
+          tdName.className = "cell-name";
+
+          const tdStatus = document.createElement("td");
+          tdStatus.className = "cell-status";
+          const pill = document.createElement("span");
+          pill.className = "pill";
+          const pillDot = document.createElement("span");
+          pillDot.className = "pill-dot";
+          pillDot.setAttribute("aria-hidden", "true");
+          const pillText = document.createElement("span");
+          pill.append(pillDot, pillText);
+          tdStatus.appendChild(pill);
+
+          const tdClips = document.createElement("td");
+          tdClips.className = "cell-clips col-clips";
+
+          const tdCreated = document.createElement("td");
+          tdCreated.className = "cell-created col-created";
+
+          const tdOpen = document.createElement("td");
+          tdOpen.className = "cell-open col-open";
+          const link = document.createElement("a");
+          link.href = jobUrl(job.id);
+          link.textContent = "Open →";
+          tdOpen.appendChild(link);
+
+          tr.append(tdName, tdStatus, tdClips, tdCreated, tdOpen);
+          tr._refs = { tdName, pill, pillText, tdClips, tdCreated, link };
+          return tr;
+        }
+
+        function updateRecentRow(tr, job) {
+          const r = tr._refs;
+          const displayName = cleanName(job.name, job.id);
+          setText(r.tdName, displayName);
+          if (r.tdName.title !== (job.name || job.id)) {
+            r.tdName.title = job.name || job.id;
+          }
+
+          const statusKey = job.status || "unknown";
+          const pillClass = `pill status-${statusKey}`;
+          if (r.pill.className !== pillClass) {
+            r.pill.className = pillClass;
+          }
+          setText(r.pillText, STATUS_LABELS[statusKey] || formatStage(statusKey));
+
+          let clipsText = "—";
+          if (statusKey === "done") {
+            if (doneClipsCache.has(job.id)) {
+              clipsText = String(doneClipsCache.get(job.id));
+            } else {
+              clipsText = "…";
+            }
+          }
+          setText(r.tdClips, clipsText);
+
+          setText(r.tdCreated, formatRelative(job.created_at));
+          const fullDate = formatFullDate(job.created_at);
+          if (fullDate && r.tdCreated.title !== fullDate) {
+            r.tdCreated.title = fullDate;
+          }
+        }
+
+        function renderRecent(recentJobs) {
+          setText(el.recentCount, recentJobs.length > 0 ? `Last ${recentJobs.length}` : "");
+
+          if (recentJobs.length === 0) {
+            el.recentCard.classList.add("hidden");
+            el.recentEmpty.classList.remove("hidden");
+            setText(el.recentEmpty, "No jobs yet.");
+            for (const [id, row] of recentRows) {
+              row.remove();
+              recentRows.delete(id);
+            }
+            return;
+          }
+
+          el.recentCard.classList.remove("hidden");
+          el.recentEmpty.classList.add("hidden");
+
+          const keepIds = new Set(recentJobs.map((j) => j.id));
+          for (const [id, row] of recentRows) {
+            if (!keepIds.has(id)) {
+              row.remove();
+              recentRows.delete(id);
+            }
+          }
+
+          recentJobs.forEach((job, idx) => {
+            let row = recentRows.get(job.id);
+            if (!row) {
+              row = createRecentRow(job);
+              recentRows.set(job.id, row);
+            }
+            updateRecentRow(row, job);
+
+            const currentAtIdx = el.recentTbody.children[idx];
+            if (currentAtIdx !== row) {
+              el.recentTbody.insertBefore(row, currentAtIdx || null);
+            }
+          });
+        }
+
+        function updateClipTotals(doneJobs) {
+          let total = 0;
+          let resolved = 0;
+          for (const job of doneJobs) {
+            if (doneClipsCache.has(job.id)) {
+              total += doneClipsCache.get(job.id);
+              resolved++;
+            }
+          }
+          const display = doneJobs.length === 0 || resolved > 0 ? String(total) : "…";
+          setText(el.totalClips, display);
+          setText(
+            el.statDoneSub,
+            doneJobs.length === 0 || resolved > 0
+              ? `${total} ${total === 1 ? "clip" : "clips"} made`
+              : "Counting clips…"
+          );
+        }
+
+        async function fetchDoneClipCounts(doneJobs, recentJobs) {
+          const toFetch = doneJobs.filter(
+            (j) => !doneClipsCache.has(j.id) && !doneFetchesInFlight.has(j.id)
+          );
+          if (toFetch.length === 0) return;
+
+          // Fetch in small batches to stay gentle on the local server
+          const BATCH = 6;
+          for (let i = 0; i < toFetch.length; i += BATCH) {
+            const slice = toFetch.slice(i, i + BATCH);
+            slice.forEach((j) => doneFetchesInFlight.add(j.id));
+
+            await Promise.allSettled(
+              slice.map(async (job) => {
+                try {
+                  const detail = await fetchJson(`/api/jobs/${encodeURIComponent(job.id)}`);
+                  const count = Array.isArray(detail.clips) ? detail.clips.length : 0;
+                  doneClipsCache.set(job.id, count);
+                } finally {
+                  doneFetchesInFlight.delete(job.id);
+                }
+              })
+            );
+
+            // Refresh counts & visible recent rows incrementally without flicker
+            updateClipTotals(doneJobs);
+            for (const job of recentJobs) {
+              const row = recentRows.get(job.id);
+              if (row && job.status === "done" && doneClipsCache.has(job.id)) {
+                setText(row._refs.tdClips, String(doneClipsCache.get(job.id)));
+              }
+            }
+          }
+        }
+
+        async function refresh() {
+          try {
+            const jobsRaw = await fetchJson("/api/jobs");
+            const jobs = Array.isArray(jobsRaw) ? jobsRaw.slice() : [];
+
+            // Newest first
+            jobs.sort((a, b) => {
+              const ta = parseTimestamp(a.created_at) ?? 0;
+              const tb = parseTimestamp(b.created_at) ?? 0;
+              return tb - ta;
+            });
+
+            const activeJobs = [];
+            const doneJobs = [];
+            let runningCount = 0;
+            let queuedCount = 0;
+            let waitingCount = 0;
+            let failedCount = 0;
+
+            for (const job of jobs) {
+              const st = job.status;
+              if (ACTIVE_STATUSES.has(st)) activeJobs.push(job);
+              if (RUNNING_STATUSES.has(st)) runningCount++;
+              if (st === "queued") queuedCount++;
+              if (st === "awaiting_choice") waitingCount++;
+              if (st === "done") doneJobs.push(job);
+              if (FAILED_STATUSES.has(st)) failedCount++;
+            }
+
+            // Fetch detail for all active jobs in parallel
+            const detailsById = new Map();
+            if (activeJobs.length > 0) {
+              const results = await Promise.allSettled(
+                activeJobs.map(async (job) => {
+                  const detail = await fetchJson(`/api/jobs/${encodeURIComponent(job.id)}`);
+                  return [job.id, detail];
+                })
+              );
+              for (const res of results) {
+                if (res.status === "fulfilled") {
+                  detailsById.set(res.value[0], res.value[1]);
+                }
+              }
+            }
+
+            // Update stat tiles
+            setText(el.statRunning, runningCount);
+            setText(
+              el.statRunningSub,
+              queuedCount > 0 ? `${queuedCount} queued` : runningCount > 0 ? "In progress" : "Idle"
+            );
+            setText(el.statWaiting, waitingCount);
+            setText(el.statDone, doneJobs.length);
+            setText(el.statFailed, failedCount);
+            updateClipTotals(doneJobs);
+
+            const recentJobs = jobs.slice(0, RECENT_LIMIT);
+            renderActive(activeJobs, detailsById);
+            renderRecent(recentJobs);
+
+            hasLoadedOnce = true;
+            setLiveState(true);
+
+            // Lazily fetch & cache clip counts for uncached done jobs
+            if (doneJobs.length > 0) {
+              fetchDoneClipCounts(doneJobs, recentJobs);
+            }
+          } catch (_err) {
+            setLiveState(false);
+            if (!hasLoadedOnce) {
+              setText(el.activeEmpty, "Unable to reach /api/jobs. Retrying…");
+              setText(el.recentEmpty, "Unable to reach /api/jobs. Retrying…");
+            }
+          } finally {
+            clearTimeout(pollTimer);
+            pollTimer = setTimeout(refresh, POLL_MS);
+          }
+        }
+
+        // Pause/resume gracefully if tab visibility changes
+        document.addEventListener("visibilitychange", () => {
+          if (!document.hidden) {
+            clearTimeout(pollTimer);
+            refresh();
+          }
+        });
+
+        refresh();
+      })();
+    </script>
+  </body>
+</html>
