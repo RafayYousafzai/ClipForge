@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 
 export type Status = 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled'
 export type Job = { id: string; name: string; created_at: string; status: Status; error: string | null }
 type Moment = { index: number; title: string; hook: string; score: number; reason: string }
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
-  duration?: number; language?: string; mixed?: boolean; laugh_count?: number; snippet?: string; result?: unknown }
+  duration?: number; language?: string; mixed?: boolean; laugh_count?: number | null; content?: string; snippet?: string; result?: unknown }
 export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
@@ -18,7 +19,7 @@ export type Detail = Job & {
   clips: (Moment & { url: string })[]
 }
 
-const stages = ['Download', 'Listen', 'Find moments', 'Pick', 'Edit', 'Render']
+const stages = ['Download', 'Listen', 'Find', 'Pick', 'Edit', 'Render']
 const stageIndex: Record<string, number> = { download: 0, transcribe: 1, select: 2, pick: 3, cut: 4, track: 4, render: 5 }
 const funLines = ['Listening for the punchlines…', 'Counting audience laughs…', 'Following the story…']
 const selectLines = ['Hunting for the perfect hook…', 'Weighing the payoffs…', 'Finding the lines worth replaying…']
@@ -28,14 +29,26 @@ function clock(seconds: number) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
-export function Timeline({ job }: { job: Detail }) {
-  // Job details are polled while this view is open.
-  const now = Date.now() / 1000
+function waiting(job: Detail) {
+  return job.status === 'queued' || (job.status === 'rendering' && job.queued_at !== undefined)
+}
+
+function ProgressBar({ value, label, moving }: { value: number; label: string; moving: boolean }) {
+  return <div className={`progress-track ${moving ? 'moving' : ''}`} role="progressbar" aria-label={label}
+    aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}>
+    <span style={{ width: `${value}%` }} />
+  </div>
+}
+
+export function Timeline({ job, children }: { job: Detail; children: ReactNode }) {
+  const [expanded, setExpanded] = useState(false)
   const events = job.progress
   const last = events[events.length - 1]
-  const active = job.status === 'running' || job.status === 'awaiting_choice'
-    || (job.status === 'rendering' && job.queued_at === undefined)
-  const current = active ? stageIndex[last?.stage ?? 'download'] : undefined
+  const now = Date.now() / 1000
+  const inQueue = waiting(job)
+  const active = !inQueue && ['running', 'awaiting_choice', 'rendering'].includes(job.status)
+  const current = !active ? undefined : job.status === 'awaiting_choice' ? 3
+    : stageIndex[last?.stage ?? 'download']
   const elapsed = stages.map(() => 0)
   const seen = new Set<number>()
   events.forEach((event, i) => {
@@ -45,49 +58,82 @@ export function Timeline({ job }: { job: Detail }) {
     const end = events[i + 1]?.at ?? (active ? now : event.at)
     if (event.at && end) elapsed[stage] += Math.max(0, end - event.at)
   })
-  const sourceDuration = events.find(e => e.duration !== undefined)?.duration
+  const duration = events.find(e => e.duration !== undefined)?.duration
   const language = events.find(e => e.language)
-  const laughs = events.find(e => e.laugh_count !== undefined)?.laugh_count
-  const snippets = events.filter(e => e.snippet).slice(-3)
+  const laughs = events.find(e => e.laugh_count != null)?.laugh_count
+  const content = job.content ?? events.find(e => e.content)?.content
   const count = job.selected?.length ?? job.suggested?.count
-  const estimates = [undefined, sourceDuration && sourceDuration / 40, 150, undefined,
-    count && 15 * count, count && 90 * count]
-  const waiting = job.status === 'queued' || (job.status === 'rendering' && job.queued_at !== undefined)
-  let message = last?.message ?? 'Starting analysis…'
-  if (waiting) message = 'Waiting in queue'
-  if (job.status === 'interrupted') message = 'Processing interrupted'
-  if (job.status === 'cancelled') message = 'Job cancelled'
-  const rotating = current === 1 ? funLines : current === 2 ? selectLines : null
+  const estimates = [undefined, duration && duration / 40, 150, undefined, count && 15 * count, count && 90 * count]
+  const pct = job.status === 'done' ? 100 : last?.pct ?? 0
+  const estimate = current === undefined ? undefined : estimates[current]
+  let eta = '—'
+  if (inQueue) eta = 'In queue'
+  else if (current === 3) eta = 'Your choice'
+  else if (current === 0 && last?.eta != null) eta = `≈ ${clock(last.eta - (now - (last.at ?? now)))}`
+  else if (current !== undefined && estimate) eta = elapsed[current] >= estimate ? 'Finishing up' : `≈ ${clock(estimate - elapsed[current])}`
+  else if (active) eta = 'Estimating…'
+  const created = Date.parse(job.created_at) / 1000
+  const started = Number.isFinite(created) ? created : events[0]?.at ?? now
+  const total = (active || inQueue ? now : last?.at ?? started) - started
   return <>
-    <div className="progress-top"><strong>{message}</strong><span>{last?.pct ?? 0}%</span></div>
-    <progress aria-label="Job progress" value={last?.pct ?? 0} max={100} />
-    <ol className="steps">{stages.map((name, i) => {
-      const done = seen.has(i) && (job.status === 'done' || (i < 4 && events.some(e =>
-        stageIndex[e.stage] > i || (i === 3 && e.stage === 'queue'))) ||
-        (i === 4 && job.selected?.[job.selected.length - 1] === last?.clip && current === 5))
+    <ol className="steps" aria-label="Job steps">{stages.map((name, i) => {
       const isCurrent = current === i
-      const estimate = estimates[i]
-      let timing = estimate ? `≈ ${clock(estimate)}` : ''
-      if (isCurrent || done || seen.has(i)) {
-        timing = `${clock(elapsed[i])} elapsed`
-        if (isCurrent && i === 0) timing += last?.eta !== undefined
-          ? ` · ≈ ${clock(last.eta - (now - (last.at ?? now)))} left` : ' · preparing source'
-        if (isCurrent && i === 3) timing += ' · your choice'
-        if (isCurrent && estimate) timing += elapsed[i] < estimate
-          ? ` · ≈ ${clock(estimate - elapsed[i])} left` : ' · finishing up'
-      }
+      const done = seen.has(i) && !isCurrent && (job.status === 'done' ||
+        (current !== undefined ? i < current : events.some(e => stageIndex[e.stage] > i || (i === 3 && e.stage === 'queue'))))
+      const stageEstimate = estimates[i]
+      const timing = seen.has(i) ? clock(elapsed[i]) : stageEstimate ? `≈ ${clock(stageEstimate)}` : ''
       return <li className={isCurrent ? 'current' : done ? 'complete' : ''} key={name} aria-current={isCurrent ? 'step' : undefined}>
-        <span aria-hidden="true">{done ? '✓' : isCurrent ? '●' : '○'}</span><div>{name}<small>{timing}</small></div>
+        <span className="step-mark" aria-hidden="true">{done && <svg viewBox="0 0 16 16"><path d="m3 8 3.3 3.3L13 4.7" /></svg>}</span>
+        <span>{name}<span className="sr-only">{done ? ', complete' : isCurrent ? ', active' : ', pending'}</span></span>
+        <small>{timing}</small>
       </li>
     })}</ol>
-    {rotating && <p className="fun-line">{rotating[Math.floor(elapsed[current!] / 5) % rotating.length]}</p>}
-    {(current === 1 || current === 2) && snippets.length > 0 &&
-      <blockquote className="snippets">{snippets.map((e, i) => <p key={i}>{e.snippet}</p>)}</blockquote>}
-    {language && <p className="analysis-facts">{language.mixed ? 'Hindi / English' :
-      new Intl.DisplayNames(['en'], { type: 'language' }).of(language.language!)}
-      {laughs === 0 && ' · No live audience detected'}
-      {laughs !== undefined && laughs > 0 && ` · ${laughs} likely audience reaction${laughs === 1 ? '' : 's'} (laughs or applause)`}</p>}
+    <button className="rail-toggle compact-button" aria-expanded={expanded} aria-controls="job-details"
+      onClick={() => setExpanded(!expanded)}>{pct}% · {expanded ? 'Hide details' : 'Job details'}</button>
+    <div id="job-details" className={`rail-details ${expanded ? 'expanded' : ''}`}>
+      <div className="progress-top"><strong>Overall progress</strong><b>{pct}%</b></div>
+      <ProgressBar value={pct} label="Overall progress" moving={active && current !== 3} />
+      <dl className="job-timing"><div><dt>Elapsed</dt><dd>{Number.isFinite(total) ? clock(total) : '—'}</dd></div>
+        <div><dt>Step ETA</dt><dd>{eta}</dd></div></dl>
+      {(language || laughs != null || content && content !== 'auto') && <ul className="analysis-facts" aria-label="Source details">
+        {language?.language && <li>{language.mixed ? 'Hindi / English' :
+          new Intl.DisplayNames(['en'], { type: 'language' }).of(language.language)}</li>}
+        {laughs != null && <li>{laughs ? `${laughs} likely audience reaction${laughs === 1 ? '' : 's'}` : 'No live audience detected'}</li>}
+        {content && content !== 'auto' && <li>{content === 'gaming' ? 'Gaming' : 'Talk / Podcast'}</li>}
+      </ul>}
+      {children}
+    </div>
   </>
+}
+
+export function Analysis({ job }: { job: Detail }) {
+  const events = job.progress
+  const last = events[events.length - 1]
+  const queued = waiting(job)
+  const stage = last?.stage
+  const rotating = stage === 'transcribe' ? funLines : stage === 'select' ? selectLines : []
+  const start = events.find(e => e.stage === stage)?.at
+  const tick = start ? Math.max(0, Math.floor((Date.now() / 1000 - start) / 5)) : 0
+  const snippets = events.filter(e => e.snippet)
+  const feed = useRef<HTMLOListElement>(null)
+  const follow = useRef(true)
+  useLayoutEffect(() => {
+    if (feed.current && follow.current) feed.current.scrollTop = feed.current.scrollHeight
+  }, [snippets.length])
+  return <section className="analysis-stage">
+    <div className="analysis-status">
+      <h2 role="status" key={queued ? 'queue' : last?.message}>{queued ? 'Waiting in queue' : last?.message ?? 'Starting analysis…'}</h2>
+      {!queued && rotating.length > 0 && <p key={rotating[tick % rotating.length]}>{rotating[tick % rotating.length]}</p>}
+    </div>
+    <section className="transcript"><h3>Live transcript</h3>
+      {snippets.length ? <ol ref={feed} role="log" aria-label="Live transcript" onScroll={e => {
+        const list = e.currentTarget
+        follow.current = list.scrollHeight - list.clientHeight - list.scrollTop < 3
+      }}>{snippets.slice(-6).map((e, i, recent) =>
+        <li key={snippets.length - recent.length + i} style={{ opacity: 1 - .09 * (recent.length - 1 - i) }}>{e.snippet}</li>)}</ol>
+        : <p className="muted">Transcript lines will appear here as the video is analyzed.</p>}
+    </section>
+  </section>
 }
 
 export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choose: (indices: number[]) => void }) {
@@ -101,14 +147,14 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
   const presets: [string, number][] = [
     ['Top 1', 1], ['Top 3', 3], [`AI pick (${recommended})`, recommended], ['All', moments.length],
   ]
-  if (!moments.length) return null
+  if (!moments.length) return <p>All available moments have been rendered.</p>
   return <section className="picker">
     <header className="pick-banner">
       <h2>AI found {moments.length} {moments.length === 1 ? 'moment' : 'moments'} — recommends {recommended}</h2>
       <p>{job.suggested?.why}</p>
     </header>
     <div className="quick-picks">{presets.map(([label, n]) => <button key={label} disabled={busy} onClick={() => setSelected(top(n))}>{label}</button>)}</div>
-    {moments.map(c => <article className="candidate" key={c.index}>
+    <div className="candidate-grid">{moments.map((c, i) => <article className="candidate" key={c.index} style={{ animationDelay: `${i * 40}ms` }}>
       <label><input type="checkbox" checked={selected.includes(c.index)} disabled={busy} onChange={e =>
         setSelected(e.target.checked ? [...selected, c.index] : selected.filter(i => i !== c.index))} />
         <span className="candidate-text"><strong>{c.hook}</strong><small>{c.title}</small></span>
@@ -125,7 +171,7 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
           setPreview(preview === c.index ? null : c.index)}>{preview === c.index ? 'Close preview' : 'Preview ↗'}</button></div>
       {preview === c.index && <video controls playsInline autoPlay preload="metadata" aria-label={`Preview ${c.title}`}
         src={`/media/source/${job.id}#t=${c.start},${Math.min(c.end, c.start + 5)}`} />}
-    </article>)}
+    </article>)}</div>
     <div className="render-action"><button className="primary" disabled={busy || !selected.length}
       onClick={() => choose(selected)}>Render {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
       <span>≈ {1.5 * selected.length} min</span></div>
@@ -134,10 +180,10 @@ export function Picker({ job, busy, choose }: { job: Detail; busy: boolean; choo
 
 export function Results({ job }: { job: Detail }) {
   const rendering = job.status === 'rendering'
-  const indices = [...new Set([...job.clips.map(c => c.index), ...(rendering ? job.selected ?? [] : [])])]
-  return <>
+  const indices = [...new Set([...job.clips.map(c => c.index), ...(rendering ? job.selected ?? [] : [])])].sort((a, b) => a - b)
+  return <section className="results">
     <h2>Clips <span className="counter">{job.clips.length}{rendering && ` / ${indices.length}`}</span></h2>
-    {!indices.length && <p className="muted">No finished clips.</p>}
+    {!indices.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
     <div className="clip-grid">{indices.map(index => {
       const clip = job.clips.find(c => c.index === index)
       if (clip) return <article className="clip-card" key={index}>
@@ -148,8 +194,8 @@ export function Results({ job }: { job: Detail }) {
       const pct = event?.clip_pct ?? 0
       return <article className="clip-card" key={index}>
         <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
-          <progress aria-label={`Render progress for clip ${index}`} value={pct} max={100} /></div>
+          <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
         <div className="clip-info"><h3>{job.candidates.find(c => c.index === index)?.hook}</h3></div></article>
     })}</div>
-  </>
+  </section>
 }

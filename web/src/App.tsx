@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type { FormEvent } from 'react'
 import './App.css'
 import { Notifications } from './Notifications'
-import { Picker, Results, Timeline } from './JobProgress'
+import { Analysis, Picker, Results, Timeline } from './JobProgress'
 import type { Detail, Job, Status } from './JobProgress'
 
 let audio: AudioContext | undefined
@@ -155,8 +156,7 @@ function FindMore({ reserve, busy, search, reveal, gaming }: {
 }) {
   const [selected, setSelected] = useState<string[]>([])
   const [instructions, setInstructions] = useState('')
-  return <section className="find-more">
-    <h2>Find more clips</h2>
+  return <div className="find-more">
     <fieldset disabled={busy}><legend>Vibes</legend><div className="chips">
       {(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto').map(([v, label]) =>
         <label key={v} className={`chip ${selected.includes(v) ? 'chosen' : ''}`}>
@@ -172,7 +172,25 @@ function FindMore({ reserve, busy, search, reveal, gaming }: {
       {reserve > 0 && <button disabled={busy} onClick={reveal}>Show more (free)</button>}
     </div>
     <small className="muted">Find more scans about 10% of a long transcript. Short videos may use a larger share.</small>
-  </section>
+  </div>
+}
+
+function stageFor(status: Status) {
+  if (status === 'queued' || status === 'running') return 'analysis'
+  if (status === 'awaiting_choice') return 'pick'
+  if (status === 'rendering' || status === 'done') return 'clips'
+  return 'stopped'
+}
+
+function CopyLink({ id }: { id: string }) {
+  const [message, setMessage] = useState('')
+  async function copy() {
+    const url = new URL('/job/' + id, location.origin).href
+    try { await navigator.clipboard.writeText(url); setMessage('Link copied') }
+    catch { setMessage(url) }
+  }
+  return <><button className="compact-button" onClick={copy}>Copy link</button>
+    <span role="status" className="copy-feedback">{message}</span></>
 }
 
 function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; newJob: () => void }) {
@@ -208,27 +226,39 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not update this job.') }
     finally { setPending(false); setConfirm(null) }
   }
+  const stage = stageFor(job.status)
   return <section className="job-view">
-    <button className="text-button" onClick={newJob}>← New job</button>
-    <h1>{statusLabel[job.status]}<em>.</em></h1><p className="job-name">{job.name}</p>
-    <Notifications id={job.id} active={live || job.status === 'awaiting_choice'} />
-    <div className="progress-panel">
-      <Timeline job={job} />
-      {job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
-      {job.error && <p className="notice" role="alert">{job.error}</p>}
-      {confirm ? <div className="confirm"><span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
-        <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
-        <button onClick={() => setConfirm(null)}>Keep job</button></div> :
-        <button className="text-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
-      {error && <p role="alert">{error}</p>}
+    <header className="job-header">
+      <button className="text-button" onClick={newJob}>← New job</button>
+      <div className="job-heading"><div><h1>{statusLabel[job.status]}<em>.</em></h1>
+        <p className="job-name" title={job.name}>{job.name}</p></div>
+        <div className="job-actions">{confirm ? <div className="confirm">
+          <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
+          <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
+          <button onClick={() => setConfirm(null)}>Keep job</button></div> :
+          <button className="compact-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove job'}</button>}
+          <CopyLink id={job.id} />
+        </div>
+      </div>
+    </header>
+    <div className="job-grid">
+      <aside className="job-rail" aria-label="Job progress and controls">
+        <Timeline job={job}>
+          <Notifications id={job.id} active={live || job.status === 'awaiting_choice'} />
+          {(job.status === 'done' || stage === 'pick') && <details className="more-panel" key={job.status} open={stage === 'pick'}>
+            <summary>Find more clips</summary><FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
+              busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} />
+          </details>}
+        </Timeline>
+      </aside>
+      <section className="job-stage" aria-label={statusLabel[job.status]} key={stage}>
+        {(job.error || error) && <p className="notice" role="alert">{error || job.error}</p>}
+        {stage === 'analysis' && <Analysis job={job} />}
+        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })} />}
+        {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
+        {(stage === 'clips' || stage === 'stopped') && <Results job={job} />}
+      </section>
     </div>
-    {(job.status === 'done' || job.status === 'awaiting_choice') && <FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
-      busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} />}
-    {job.status === 'awaiting_choice' && <Picker key={job.new_from ?? 0} job={job} busy={pending}
-      choose={clips => advance('render', { clips })} />}
-    {job.status !== 'awaiting_choice' && job.suggested && <p className="recommendation">
-      <strong>AI recommends {job.suggested.count}</strong> — {job.suggested.why}</p>}
-    {(job.status === 'rendering' || !live && job.status !== 'awaiting_choice' || job.clips.length > 0) && <Results job={job} />}
   </section>
 }
 
@@ -236,6 +266,7 @@ function selectedId() { return location.pathname.match(/^\/job\/([a-zA-Z0-9-]+)\
 
 export default function App() {
   const [id, setId] = useState(selectedId)
+  const displayed = useRef<{ id: string; stage: string } | null>(null)
   const sessionJobs = useRef(new Set<string>())
   const [jobs, setJobs] = useState<Job[]>([])
   const [job, setJob] = useState<Detail | null>(null)
@@ -273,7 +304,16 @@ export default function App() {
         const exists = history.some(item => item.id === id)
         const detail = exists ? await read<Detail>(`/api/jobs/${id}`, init) : null
         if (!controller.signal.aborted) {
-          setJob(detail)
+          const stage = detail && stageFor(detail.status)
+          if (stage && displayed.current?.id === id && stage !== displayed.current.stage &&
+            document.startViewTransition &&
+            !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            await document.startViewTransition(() => {
+              if (!controller.signal.aborted) flushSync(() => setJob(detail))
+            }).updateCallbackDone
+          } else setJob(detail)
+          if (controller.signal.aborted) return
+          displayed.current = stage ? { id, stage } : null
           setError(id && !exists ? 'This job is no longer in history.' : '')
         }
       } catch (err) {
@@ -290,7 +330,7 @@ export default function App() {
     <a className="brand" href="/" aria-label="ClipForge home"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ClipForge</a>
     <span className="local"><i /> Local workspace</span>
   </div></header>
-    <main className="workspace"><div className="editor">
+    <main className={id ? 'workspace job-workspace' : 'workspace'}><div className="editor">
       {error && <p role="alert" className="notice">{error} <button onClick={refresh}>Retry</button>{id && <button onClick={() => navigate('')}>New job</button>}</p>}
       {!id ? <Studio onCreated={created => {
         sessionJobs.current.add(created)
@@ -299,7 +339,7 @@ export default function App() {
         navigate(created)
       }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} newJob={() => navigate('')} />
         : <p aria-live="polite">{error ? 'Job unavailable.' : 'Loading job…'}</p>}
-    </div><aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
+    </div>{!id && <aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :
@@ -308,5 +348,5 @@ export default function App() {
         }}>
           <strong>{j.name}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}</span>
         </a></li>)}</ul>}
-    </aside></main></>
+    </aside>}</main></>
 }

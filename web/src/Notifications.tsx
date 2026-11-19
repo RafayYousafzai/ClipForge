@@ -50,20 +50,13 @@ export function Notifications({ id, active }: { id: string; active: boolean }) {
     } catch (err) { setMessage(err instanceof Error ? err.message : 'Could not enable notifications.') }
     finally { setBusy(false) }
   }
-  async function copy() {
-    const url = new URL('/job/' + id, location.origin).href
-    try { await navigator.clipboard.writeText(url); setMessage('Job link copied.') }
-    catch { setMessage(url) }
-  }
-  return <section className="progress-panel">
-    {active && <p>{enabled ? "You can close this tab — we'll notify you when it's ready" :
-      'You can close this tab and return using your job link.'}</p>}
-    <div className="quick-picks">
-      {active && supported && !enabled && <button disabled={!setup || busy} onClick={notify}>Notify me when done</button>}
-      <button onClick={copy}>Copy job link</button>
-    </div>
-    {active && !supported && !iphone && <p>Push notifications are unavailable in this browser.</p>}
-    {active && iphone && !matchMedia('(display-mode: standalone)').matches && <p>Add to Home Screen to get notifications</p>}
+  if (!active) return null
+  return <section className="notifications" aria-label="Job notifications">
+    <p>{enabled ? "You can close this tab — we'll notify you when it's ready." :
+      'You can close this tab and return using your job link.'}</p>
+    {supported && !enabled && <button className="compact-button" disabled={!setup || busy} onClick={notify}>Notify me when done</button>}
+    {!supported && !iphone && <p>Push notifications are unavailable in this browser.</p>}
+    {iphone && !matchMedia('(display-mode: standalone)').matches && <p>Add to Home Screen to get notifications</p>}
     <span role="status">{message}</span>
   </section>
 }
