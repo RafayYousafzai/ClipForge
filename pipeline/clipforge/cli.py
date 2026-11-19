@@ -121,7 +121,7 @@ def main() -> None:
         return
 
     # 3. Cut, reframe, render each clip
-    out_dir = OUT_DIR / job
+    out_dir = OUT_DIR / job / time.strftime("%Y-%m-%d_%H-%M")
     out_dir.mkdir(parents=True, exist_ok=True)
     public_job = RENDER_DIR / "public" / "jobs" / job
     public_job.mkdir(parents=True, exist_ok=True)
