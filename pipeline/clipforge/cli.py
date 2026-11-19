@@ -103,6 +103,7 @@ def main() -> None:
     ap.add_argument("--music", type=Path)
     ap.add_argument("--instructions", default="")
     ap.add_argument("--model", default="opus", help="Claude model alias for clip selection")
+    ap.add_argument("--editor-model", default="sonnet", help="Claude model alias for polishing moments")
     phase = ap.add_mutually_exclusive_group()
     phase.add_argument("--only", metavar="I,J,K", help="render these one-based ranks from cached clips.json")
     ap.add_argument("--selection-file", type=Path, help="save or reuse this job’s selection snapshot")
@@ -215,7 +216,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     # 2. Pick moments (cached)
     picks_file = work / "clips.json"
     progress.emit("select", 30, "Selecting moments")
-    settings = [6, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe]
+    settings = [7, args.cold_open, language, mixed, count, args.min, args.max, args.model, args.instructions, args.vibe, args.editor_model]
     cached = {}
     if not args.reselect:
         if args.selection_file and args.selection_file.is_file():
@@ -235,14 +236,23 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         ensure_audio()
         reactions = signals.detect_reactions(audio, words)
         laugh_count = len(reactions)
-        progress.emit("select", 32, "Finding standout moments", laugh_count=laugh_count)
+        message = "Finding standout moments" if reactions else "No live audience detected"
+        log(message)
+        progress.emit("select", 32, message, laugh_count=laugh_count)
         audio.unlink()
         log(f"asking Claude ({args.model}) to select moments...")
         suggested = {}
         candidates = select_clips(words, count, args.min, args.max, args.model, args.instructions,
                                   hinglish=language == "hi" or mixed, reactions=reactions,
                                   vibe=args.vibe, suggested=suggested)
-        reviewed = review_clips(candidates, words, reactions, args.model, args.cold_open, args.min, args.max)
+
+        def polishing(i: int, total: int) -> None:
+            message = f"Polishing moment {i}/{total}"
+            progress.emit("select", 33 + 6 * i // total, message)
+            log(message)
+
+        reviewed = review_clips(candidates, words, reactions, args.editor_model, args.cold_open,
+                                args.min, args.max, polishing)
         clips = prepare_clips(reviewed, words, info["duration"], count, reactions)
     clips = [{**c, "index": rank, "duration": round(c["end"] - c["start"], 3)}
              for rank, c in enumerate(clips[:10], 1)]

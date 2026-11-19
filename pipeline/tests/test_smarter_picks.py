@@ -1,31 +1,77 @@
+import re
+import subprocess
 import tempfile
+import threading
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from clipforge.edit import edit_words
-from clipforge.select_clips import prepare_clips, review_clips
+from clipforge.select_clips import marked_transcript, prepare_clips, review_clips
 from clipforge.signals import detect_reactions
 
 
 class SmarterPicksTest(unittest.TestCase):
-    def test_wordless_loudness_and_sustained_speech_peaks(self) -> None:
-        rate = 16000
-        tone = np.sin(2 * np.pi * 440 * np.arange(rate * 20) / rate)
-        amplitude = np.full(rate * 20, 2000)
-        amplitude[rate * 7:rate * 8] = 6000
-        amplitude[rate * 11:rate * 11 + rate // 2] = 6000
-        amplitude[rate * 19:] = 0
+    def reactions(self, seconds: int, bursts: list[tuple[float, float, int]],
+                  words: list[dict] | None = None) -> list[tuple[float, float]]:
+        rate = 1000
+        samples = np.full(rate * seconds, 1000, dtype="<i2")
+        for start, end, level in bursts:
+            samples[round(start * rate):round(end * rate)] = level
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "audio.wav"
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, rate, 0, "NONE", ""))
-                wav.writeframes((amplitude * tone).astype("<i2").tobytes())
-            words = [{"start": 0, "end": 17}, {"start": 18, "end": 19}]
-            self.assertEqual(detect_reactions(path, words), [(7, 8), (17, 18)])
+                wav.writeframes(samples.tobytes())
+            return detect_reactions(path, words or [])
+
+    def test_reaction_threshold_duration_speech_and_strength(self) -> None:
+        bursts = [(10, 11, 2199), (20, 21, 2200), (30, 30.5, 4000),
+                  (45, 53, 3000), (70, 78.25, 5000), (90, 91, 6000)]
+        self.assertEqual(self.reactions(100, bursts, [{"start": 90, "end": 91}]),
+                         [(45, 53), (20, 21)])
+
+    def test_merge_before_density_check_and_never_across_speech(self) -> None:
+        bursts = [(10, 11, 3000), (12.75, 14, 3000), (16, 17, 3000)]
+        self.assertEqual(self.reactions(60, bursts), [(10, 14), (16, 17)])
+        self.assertEqual(self.reactions(59, bursts), [])
+        self.assertEqual(self.reactions(90, bursts, [{"start": 12, "end": 12.1}]),
+                         [(10, 11), (12.75, 14), (16, 17)])
+
+    def test_transcript_caps_markers_by_strength_then_orders_by_time(self) -> None:
+        bursts = [(i * 30 + 10, i * 30 + 11, 3000 + i) for i in range(61)]
+        ranked = self.reactions(61 * 30, bursts)
+        transcript = marked_transcript([], ranked, 0, 61 * 30)
+        starts = [float(t) for t in re.findall(r"\[([\d.]+)\] \(LIKELY AUDIENCE", transcript)]
+        self.assertEqual(starts, [lo for lo, _, _ in bursts[1:]])
+
+    @patch("clipforge.select_clips.ask_claude")
+    def test_parallel_review_retries_and_preserves_order(self, ask: Mock) -> None:
+        gate = threading.Barrier(5, timeout=5)
+        attempts = [0] * 6
+        picks = [{"title": f"title{i}", "start": 1, "end": 3} for i in range(6)]
+
+        def editor(prompt: str, schema: dict, model: str, *, timeout: int) -> dict:
+            index = next(i for i, pick in enumerate(picks) if pick["title"] in prompt)
+            attempts[index] += 1
+            self.assertEqual((model, timeout), ("sonnet", 180))
+            if index < 5 and attempts[index] == 1:
+                gate.wait()
+            if index == 0 or (index == 1 and attempts[index] == 1):
+                raise subprocess.TimeoutExpired("claude", timeout)
+            return {"keep": index != 2, "start": 2, "end": 3}
+
+        ask.side_effect = editor
+        progress = Mock()
+        result = review_clips(picks, [], [], "sonnet", False, 1, 5, progress)
+        self.assertEqual(attempts, [2, 2, 1, 1, 1, 1])
+        self.assertEqual(result[0], picks[0])
+        self.assertEqual([(p["title"], p["start"]) for p in result[1:]],
+                         [(f"title{i}", 2) for i in (1, 3, 4, 5)])
+        self.assertEqual([c.args for c in progress.call_args_list], [(i, 6) for i in range(1, 7)])
 
     @patch("clipforge.select_clips.ask_claude")
     def test_review_with_context_then_snap_and_keep_reaction(self, ask) -> None:

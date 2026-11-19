@@ -52,9 +52,14 @@ class WebPipelineTest(unittest.TestCase):
         pick = {"title": "Hello", "hook": "Wait for it", "emphasis": ["Hello"], "start": 1, "end": 2,
                 "score": 91, "reason": "Quick payoff"}
         second = {**pick, "title": "Later", "score": 80, "start": 3, "end": 4}
-        ask = self.enterContext(patch("clipforge.select_clips.ask_claude", side_effect=[
-            {"clips": [second, pick], "suggested": suggestion}, {"keep": True, "start": 3, "end": 4},
-            {"keep": True, "start": 1, "end": 2}]))
+        def respond(prompt: str, schema: dict, model: str, **kwargs: int) -> dict:
+            if model == "opus":
+                return {"clips": [second, pick], "suggested": suggestion}
+            self.assertEqual(model, "sonnet")
+            candidate = second if "Later." in prompt else pick
+            return {"keep": True, "start": candidate["start"], "end": candidate["end"]}
+
+        ask = self.enterContext(patch("clipforge.select_clips.ask_claude", side_effect=respond))
         self.enterContext(patch.object(cli.media, "probe", return_value={"width": 1920, "height": 1080, "fps": 30, "duration": 5}))
         audio = self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
         self.enterContext(patch.object(cli.signals, "detect_reactions", return_value=[]))

@@ -2,6 +2,8 @@
 import json
 import math
 import subprocess
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .edit import FPS
 from .signals import Reaction
@@ -81,7 +83,7 @@ TRANSCRIPT:
 """
 
 
-def ask_claude(prompt: str, schema: dict, model: str) -> dict:
+def ask_claude(prompt: str, schema: dict, model: str, *, timeout: int = 900) -> dict:
     proc = subprocess.run(
         [
             "claude", "-p",
@@ -90,7 +92,7 @@ def ask_claude(prompt: str, schema: dict, model: str) -> dict:
             "--json-schema", json.dumps(schema),
             "--tools", "",  # pure reasoning, no tools needed
         ],
-        input=prompt, capture_output=True, text=True, timeout=900,
+        input=prompt, capture_output=True, text=True, timeout=timeout,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"claude CLI failed:\n{proc.stderr or proc.stdout}")
@@ -106,7 +108,8 @@ def ask_claude(prompt: str, schema: dict, model: str) -> dict:
 def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float) -> str:
     lines = []
     index = 0
-    for start, end in reactions:
+    # Detection ranks by strength. Insert the strongest markers in transcript order.
+    for start, end in sorted(reactions[:60]):
         if end <= lo or start >= hi:
             continue
         start, end = max(lo, start), min(hi, end)
@@ -122,7 +125,8 @@ def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, h
 
 
 def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reaction],
-                 model: str, cold_open: bool, min_len: int, max_len: int) -> list[dict]:
+                 model: str, cold_open: bool, min_len: int, max_len: int,
+                 on_progress: Callable[[int, int], None] | None = None) -> list[dict]:
     number = {"type": "number"}
     bounds = {"start": number, "end": number}
     properties = {**bounds, "keep": {"type": "boolean"}}
@@ -133,8 +137,8 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
         teaser_request = ("For a strong punchline, return teaser with the absolute start and end "
                           "of a complete 1.5–2.5s payoff line within the tightened story. Otherwise return null.")
     schema = {"type": "object", "properties": properties, "required": list(properties)}
-    reviewed = []
-    for pick in candidates:
+
+    def review(pick: dict) -> dict | None:
         lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
         context = [w for w in words if lo <= w["start"] < hi]
         prompt = (f"Tighten this candidate ({pick['start']} to {pick['end']} seconds): {pick['title']}. "
@@ -143,11 +147,32 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
                   f"Aim for {min_len}–{max_len}s. Return absolute source seconds for start and end, "
                   f"and keep=true only if the clip is genuinely great. {teaser_request}\n"
                   + marked_transcript(context, reactions, lo, hi))
-        edit = ask_claude(prompt, schema, model)
-        if edit["keep"] and lo <= edit["start"] < edit["end"] <= hi:
-            reviewed.append({**pick, "start": edit["start"], "end": edit["end"],
-                             "teaser": edit.get("teaser") if cold_open else None})
-    return reviewed
+        for attempt in range(2):
+            try:
+                edit = ask_claude(prompt, schema, model, timeout=180)
+                if edit["keep"] is False:
+                    return None
+                if edit["keep"] is not True or not lo <= edit["start"] < edit["end"] <= hi:
+                    raise ValueError("Invalid editor response")
+                teaser = edit.get("teaser") if cold_open else None
+                if teaser is not None and not edit["start"] <= teaser["start"] < teaser["end"] <= edit["end"]:
+                    raise ValueError("Invalid teaser interval")
+                return {**pick, "start": edit["start"], "end": edit["end"], "teaser": teaser}
+            except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                if attempt:
+                    return pick
+
+    total = len(candidates)
+    reviewed: list[dict | None] = [None] * total
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        if total and on_progress:
+            on_progress(1, total)
+        pending = {pool.submit(review, pick): i for i, pick in enumerate(candidates)}
+        for done, future in enumerate(as_completed(pending), 1):
+            reviewed[pending[future]] = future.result()
+            if done < total and on_progress:
+                on_progress(done + 1, total)
+    return [pick for pick in reviewed if pick is not None]
 
 
 def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,

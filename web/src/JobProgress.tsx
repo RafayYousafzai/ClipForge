@@ -82,7 +82,8 @@ export function Timeline({ job }: { job: Detail }) {
       <blockquote className="snippets">{snippets.map((e, i) => <p key={i}>{e.snippet}</p>)}</blockquote>}
     {language && <p className="analysis-facts">{language.mixed ? 'Hindi / English' :
       new Intl.DisplayNames(['en'], { type: 'language' }).of(language.language!)}
-      {laughs !== undefined && ` · ${laughs} likely audience reaction${laughs === 1 ? '' : 's'} (laughs or applause)`}</p>}
+      {laughs === 0 && ' · No live audience detected'}
+      {laughs !== undefined && laughs > 0 && ` · ${laughs} likely audience reaction${laughs === 1 ? '' : 's'} (laughs or applause)`}</p>}
   </>
 }
 
