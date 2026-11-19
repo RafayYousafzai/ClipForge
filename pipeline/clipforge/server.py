@@ -205,6 +205,31 @@ def create_app(root: Path = ROOT) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)
 
+    # Password gate for sharing via a public tunnel (enabled when CLIPFORGE_PASSWORD is set).
+    password = os.environ.get("CLIPFORGE_PASSWORD", "")
+    if password:
+        import base64
+        import secrets
+
+        from fastapi import Request
+        from fastapi.responses import Response
+
+        @app.middleware("http")
+        async def require_password(request: Request, call_next):  # type: ignore[no-untyped-def]
+            if request.url.path != "/api/status":
+                ok = False
+                header = request.headers.get("authorization", "")
+                if header.lower().startswith("basic "):
+                    try:
+                        _, _, given = base64.b64decode(header[6:]).decode().partition(":")
+                        ok = secrets.compare_digest(given, password)
+                    except Exception:
+                        ok = False
+                if not ok:
+                    return Response("Password required", status_code=401,
+                                    headers={"WWW-Authenticate": 'Basic realm="ClipForge"'})
+            return await call_next(request)
+
     @app.get("/api/status")
     def status() -> dict:
         return {"pid": os.getpid()}

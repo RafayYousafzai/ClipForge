@@ -27,6 +27,46 @@ case "$command" in
     shift
     exec "$python" -m clipforge.cli "$@"
     ;;
+  share)
+    # Public temporary link (Cloudflare quick tunnel) protected by a password.
+    mkdir -p "$root/work"
+    pwfile="$root/work/share-password"
+    [[ -s "$pwfile" ]] || openssl rand -hex 5 > "$pwfile"
+    if running && [[ -z "${CLIPFORGE_PASSWORD:-}" ]]; then "$0" stop >/dev/null; fi
+    CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
+    tunnel_log="$root/work/tunnel.log"
+    : > "$tunnel_log"
+    public=""
+    # 1) Cloudflare quick tunnel
+    if command -v cloudflared >/dev/null; then
+      nohup cloudflared tunnel --no-autoupdate --url "$url" >> "$tunnel_log" 2>&1 < /dev/null &
+      echo $! > "$root/work/tunnel.pid"
+      for ((i=0; i<150; i++)); do
+        public=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$tunnel_log" | grep -v '//api\.' | head -1 || true)
+        [[ -n "$public" ]] && break
+        grep -q 'failed to request quick Tunnel' "$tunnel_log" && break
+        sleep .2
+      done
+      [[ -n "$public" ]] || { kill "$(cat "$root/work/tunnel.pid")" 2>/dev/null || true; }
+    fi
+    # 2) Fallback: localhost.run over SSH (no account)
+    if [[ -z "$public" ]]; then
+      : > "$tunnel_log"
+      nohup ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
+        -R "80:127.0.0.1:7860" nokey@localhost.run >> "$tunnel_log" 2>&1 < /dev/null &
+      echo $! > "$root/work/tunnel.pid"
+      for ((i=0; i<150; i++)); do
+        public=$(grep -oE 'https://[a-z0-9]+\.app\.lhr\.life' "$tunnel_log" | tail -1 || true)
+        [[ -n "$public" ]] && break
+        sleep .2
+      done
+    fi
+    if [[ -z "$public" ]]; then tail -n 8 "$tunnel_log" >&2; "$0" stop >/dev/null; exit 1; fi
+    echo "Share link: $public"
+    echo "Username:   anything"
+    echo "Password:   $(cat "$pwfile")"
+    echo "Stop sharing: ./clipforge stop"
+    ;;
   start)
     mkdir -p "$root/work"
     cd "$root/web"
@@ -56,9 +96,14 @@ case "$command" in
       echo "$pid" > "$pidfile"
       echo "ClipForge is running at $url (PID $pid)"
     fi
-    open "$url" || echo "Open $url in your browser."
+    [[ "${BROWSER_OPEN:-1}" == 0 ]] || open "$url" || echo "Open $url in your browser."
     ;;
   stop)
+    if [[ -f "$root/work/tunnel.pid" ]]; then
+      kill "$(cat "$root/work/tunnel.pid")" 2>/dev/null || true
+      rm -f "$root/work/tunnel.pid"
+      echo "Share link closed."
+    fi
     if running; then
       kill "$pid"
       for ((i=0; i<100; i++)); do
