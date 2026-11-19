@@ -67,8 +67,49 @@ async function read<T,>(url: string, init?: RequestInit): Promise<T> {
   return response.json()
 }
 
+type Video = { key: string; name: string; size: number; duration: number | null; added: number; jobs: number; last_job: { id: string } | null }
+
+function gb(bytes: number) { return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB` }
+function clock(seconds: number | null) {
+  if (!seconds) return '—'
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), sec = Math.floor(seconds % 60)
+  return h ? `${h}h ${m}m` : m ? `${m}m ${sec}s` : `${sec}s`
+}
+
+function Library({ selected, onSelect }: { selected: string; onSelect: (video: Video | null) => void }) {
+  const [videos, setVideos] = useState<Video[]>([])
+  const [free, setFree] = useState<number | null>(null)
+  const [confirm, setConfirm] = useState('')
+  const load = () => read<{ videos: Video[]; free_bytes: number }>('/api/library')
+    .then(data => { setVideos(data.videos); setFree(data.free_bytes) }).catch(() => {})
+  useEffect(() => { load() }, [])
+  async function remove(key: string) {
+    try { await read(`/api/library/${key}`, { method: 'DELETE' }) } catch { /* shown by reload */ }
+    if (selected === key) onSelect(null)
+    setConfirm('')
+    load()
+  }
+  if (!videos.length) return null
+  return <section className="library" id="your-videos">
+    <div className="library-head"><h2>Your videos</h2>
+      {free !== null && <span className={free < 10e9 ? 'disk low' : 'disk'}>{gb(free)} free{free < 10e9 && ' — delete videos you no longer need'}</span>}</div>
+    <p className="muted">Reuse a video without uploading again. Clips are deleted after 1 hour; videos stay until you delete them.</p>
+    <div className="library-list">{videos.map(v => <article key={v.key} className={`video-row ${selected === v.key ? 'chosen' : ''}`}>
+      <div className="video-meta"><strong title={v.name}>{displayTitle(v.name)}</strong>
+        <span>{clock(v.duration)} · {gb(v.size)} · {new Date(v.added * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{v.jobs ? ` · ${v.jobs} ${v.jobs === 1 ? 'job' : 'jobs'}` : ''}</span></div>
+      <div className="video-actions">
+        {v.last_job && <a className="compact-button" href={`/job/${v.last_job.id}`}>Open last job</a>}
+        <button type="button" className="primary small" onClick={() => { onSelect(v); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>{selected === v.key ? 'Selected ✓' : 'Use this video'}</button>
+        {confirm === v.key ? <><button type="button" className="compact-button danger" onClick={() => remove(v.key)}>Yes, delete</button>
+          <button type="button" className="compact-button" onClick={() => setConfirm('')}>Keep</button></>
+          : <button type="button" className="compact-button" onClick={() => setConfirm(v.key)}>Delete</button>}
+      </div></article>)}</div>
+  </section>
+}
+
 function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void }) {
   const [file, setFile] = useState<File | null>(null)
+  const [video, setVideo] = useState<Video | null>(null)
   const [content, setContent] = useState('auto')
   const [format, setFormat] = useState('vertical')
   const [chat, setChat] = useState<File | null>(null)
@@ -90,13 +131,14 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
   }, [])
   function choose(next: File) {
     setFile(next)
+    setVideo(null)
     setUrl('')
     setError('')
   }
   async function submit(e: FormEvent) {
     e.preventDefault()
     if (busy) return
-    if (!file && !url.trim()) { setError('Paste a video link or choose a file to get started.'); return }
+    if (!file && !url.trim() && !video) { setError('Paste a video link, choose a file, or pick one of your videos.'); return }
     const options = { content, format, clips: count, vibe, length, style, instructions,
       captions: language === 'auto' ? 'roman' : language }
     enableSound()
@@ -108,7 +150,8 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
         return
       }
       const data = new FormData()
-      data.set('url', url.trim())
+      if (video) data.set('library', video.key)
+      else data.set('url', url.trim())
       if (chat) data.set('chat', chat)
       for (const [key, value] of Object.entries(options)) data.set(key, value)
       const job = await read<{ id: string }>('/api/jobs', { method: 'POST', body: data })
@@ -122,7 +165,8 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
       onDrop={e => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files[0]) choose(e.dataTransfer.files[0]) }}>
       <div className="source-row">
         <span className="link-icon" aria-hidden="true">↗</span>
-        {file ? <div className="file-name"><strong>{file.name}</strong> <button type="button" onClick={() => setFile(null)} aria-label="Remove selected file">×</button></div>
+        {video ? <div className="file-name"><strong>{displayTitle(video.name)}</strong> <span className="muted">· from your videos</span> <button type="button" onClick={() => setVideo(null)} aria-label="Clear selected video">×</button></div>
+          : file ? <div className="file-name"><strong>{file.name}</strong> <button type="button" onClick={() => setFile(null)} aria-label="Remove selected file">×</button></div>
           : <input type="url" aria-label="Video link" placeholder="Paste a video link…" value={url} onChange={e => setUrl(e.target.value)} />}
       </div>
       <div className="upload-row"><button className="upload" type="button" onClick={() => picker.current?.click()}><span aria-hidden="true">↑</span> Upload video</button>
@@ -151,6 +195,7 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
     </div>
     {error && <p role="alert" className="notice">{error}</p>}
     <button className="primary" disabled={busy}>{busy ? 'Submitting video…' : 'Make clips →'}</button>
+    <Library selected={video?.key ?? ''} onSelect={v => { setVideo(v); if (v) { setFile(null); setUrl('') } }} />
   </form>
 }
 

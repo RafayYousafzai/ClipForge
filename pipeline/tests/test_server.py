@@ -250,7 +250,7 @@ class ServerTest(unittest.TestCase):
         saved = json.loads((self.root / "work/jobs.json").read_text())
         self.assertEqual([j["status"] for j in saved], ["done", "error"])
         self.assertEqual(self.client.delete(f"/api/jobs/{first}").json()["status"], "removed")
-        self.assertFalse(upload.exists())
+        self.assertTrue(upload.exists())  # videos are kept (managed in the video library)
         self.assertEqual(self.client.get(clip["url"]).status_code, 404)
         self.assertEqual(self.client.get(f"/media/source/{first}").status_code, 404)
 
