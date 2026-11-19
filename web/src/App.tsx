@@ -151,28 +151,36 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
 
 type MoreQuery = { vibes: string[]; instructions: string }
 
-function FindMore({ reserve, busy, search, reveal, gaming }: {
-  reserve: number; gaming: boolean; busy: boolean; search: (query: MoreQuery) => void; reveal: () => void
+type Output = { format: string; style: string; captions: string }
+
+function MakeMore({ job, busy, output, setOutput, search, remake }: {
+  job: Detail; busy: boolean; output: Output; setOutput: (o: Output) => void
+  search: (query: MoreQuery) => void; remake: () => void
 }) {
-  const [selected, setSelected] = useState<string[]>([])
+  const gaming = job.content === 'gaming'
+  const [vibe, setVibe] = useState('')
   const [instructions, setInstructions] = useState('')
-  return <div className="find-more">
-    <fieldset disabled={busy}><legend className="sr-only">Vibes</legend><div className="chips">
-      {(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto').map(([v, label]) =>
-        <label key={v} className={`chip ${selected.includes(v) ? 'chosen' : ''}`}>
-          <input type="checkbox" checked={selected.includes(v)} onChange={e =>
-            setSelected(e.target.checked ? [...selected, v] : selected.filter(item => item !== v))} />{label}
-        </label>)}
-    </div></fieldset>
-    <label className="sr-only" htmlFor="more-instructions">Instructions <span>(optional)</span></label>
-    <input id="more-instructions" className="instructions" value={instructions} disabled={busy}
-      placeholder="What else should we look for?" onChange={e => setInstructions(e.target.value)} />
-    <div className="quick-picks">
-      <button disabled={busy} onClick={() => search({ vibes: selected, instructions })}>Find more →</button>
-      <button disabled={busy || reserve === 0} onClick={reveal}>Show more (free)</button>
+  const made = new Set(job.clips.map(c => c.index)).size
+  const vibeChoices: Option[] = [['', 'Same clips'], ...(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto')]
+  const fresh = vibe !== '' || instructions.trim() !== ''
+  return <section className="make-more" id="make-more">
+    <h2>Make more clips from this video</h2>
+    <p className="muted">Uses the same transcript — no re-upload, much faster.</p>
+    <div className="make-more-options">
+      <Options label="Format" choices={formats} initial="" value={output.format} onChange={format => setOutput({ ...output, format })} />
+      <Options label="Captions language" choices={languages} initial="" value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
+      <Options label="Caption style" choices={styles} initial="" value={output.style} onChange={style => setOutput({ ...output, style })} previews />
+      <Options label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
     </div>
-    <small className="muted">Find more scans about 10% of a long transcript. Short videos may use a larger share.</small>
-  </div>
+    <label className="field-label" htmlFor="make-instructions">Tell the AI what you want <span>(optional)</span></label>
+    <input id="make-instructions" className="instructions" value={instructions} disabled={busy}
+      placeholder="e.g. only the funniest fails" onChange={e => setInstructions(e.target.value)} />
+    <div className="make-more-action">
+      <button className="primary" disabled={busy || (!fresh && made === 0)}
+        onClick={() => fresh ? search({ vibes: vibe ? [vibe] : [], instructions }) : remake()}>Make clips →</button>
+      <span className="muted">{fresh ? 'Finds new moments — you choose which to make.' : `Re-makes this job's ${made} ${made === 1 ? 'clip' : 'clips'} with the settings above.`}</span>
+    </div>
+  </section>
 }
 
 function displayTitle(name: string) {
@@ -185,34 +193,6 @@ function displayTitle(name: string) {
     .replace(/\s*\[[\w-]{11}\]$/, '')
     .replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
   return title || 'Untitled video'
-}
-
-function MorePanel({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState(false)
-  const panel = useRef<HTMLDivElement>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
-    if (!open) return
-    function outside(event: PointerEvent) {
-      if (!panel.current?.contains(event.target as Node)) setOpen(false)
-    }
-    function escape(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        setOpen(false)
-        trigger.current?.focus()
-      }
-    }
-    document.addEventListener('pointerdown', outside)
-    document.addEventListener('keydown', escape)
-    return () => {
-      document.removeEventListener('pointerdown', outside)
-      document.removeEventListener('keydown', escape)
-    }
-  }, [open])
-  return <div className="more-panel" ref={panel}>
-    <button ref={trigger} className="more-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>+ Find more</button>
-    {open && <div className="more-popover">{children}</div>}
-  </div>
 }
 
 function stageFor(status: Status) {
@@ -249,14 +229,9 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
   }, [job.status, live, pct])
   const [output, setOutput] = useState(() => ({
     format: job.options?.format ?? 'vertical', style: job.options?.style ?? 'bold', captions: job.options?.captions ?? 'auto' }))
-  const [repick, setRepick] = useState(false)
-  const outputControls = <div className="output-options">
-    <Options label="Format" choices={formats} initial={job.options?.format ?? 'vertical'} value={output.format} onChange={format => setOutput({ ...output, format })} />
-    <Options label="Style" choices={styles} initial={job.options?.style ?? 'bold'} value={output.style} onChange={style => setOutput({ ...output, style })} />
-    <Options label="Captions" choices={languages} initial={job.options?.captions ?? 'auto'} value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
-  </div>
+  const [remaking, setRemaking] = useState(false)
   async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[] }) {
-    if (action === 'render') { data = { ...data, ...output } as { clips: number[] }; setRepick(false) }
+    if (action === 'render') { data = { ...data, ...output } as { clips: number[] }; setRemaking(false) }
     setPending(true)
     setError('')
     try {
@@ -276,9 +251,11 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
     finally { setPending(false); setConfirm(null) }
   }
   const stage = stageFor(job.status)
-  const done = job.status === 'done'
-  const more = <MorePanel><FindMore gaming={job.content === 'gaming'} reserve={job.reserve_count ?? 0}
-    busy={pending} search={query => advance('more', query)} reveal={() => advance('show-more')} /></MorePanel>
+  const done = job.status === 'done' || (!live && job.status !== 'awaiting_choice' && job.clips.length > 0)
+  const ratio: Record<string, string> = { vertical: '9:16', landscape: '16:9', square: '1:1' }
+  const outputLabel = `${ratio[output.format] ?? output.format} · ${output.style} · ${languages.find(([v]) => v === output.captions)?.[1] ?? output.captions}`
+  const madeIndices = [...new Set(job.clips.map(c => c.index))]
+  const reveal = (job.reserve_count ?? 0) > 0 && <button className="compact-button" disabled={pending} onClick={() => advance('show-more')}>Show more (free)</button>
   return <section className="job-view">
     <header className="job-header">
       <button className="text-button" onClick={newJob}>← New job</button>
@@ -303,12 +280,14 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
       <section className="job-stage" aria-label={statusLabel[job.status]} key={stage}>
         {(job.error || error) && <p className="notice" role="alert">{error || job.error}</p>}
         {stage === 'analysis' && <Analysis job={job} />}
-        {stage === 'pick' && <>{outputControls}<Picker key={job.new_from ?? 0} job={job} busy={pending} choose={clips => advance('render', { clips })}>{more}</Picker></>}
-        {done && repick && <>{outputControls}<Picker all job={job} busy={pending} choose={clips => advance('render', { clips })}>
-          <button className="compact-button" onClick={() => setRepick(false)}>Close</button></Picker></>}
-        {done && !repick && job.candidates.length > 0 && <button className="compact-button make-version" onClick={() => setRepick(true)}>↻ Make another version (16:9, 1:1, other style)</button>}
+        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>{reveal}</Picker>}
+        {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>
+          <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
-        {(stage === 'clips' || stage === 'stopped') && <Results job={job}>{done && more}</Results>}
+        {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}
+        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} />}
+        {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
+          search={query => advance('more', query)} remake={() => setRemaking(true)} />}
       </section>
     </div>
   </section>

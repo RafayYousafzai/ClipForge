@@ -215,3 +215,15 @@ legend { margin-bottom: .55rem; }
 .output-options { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 0 0 24px; }
 .output-options fieldset { margin: 0; }
 .make-version { margin: 0 0 20px; }
+
+.make-more { margin-top: 56px; padding: 28px; border-radius: 18px; background: #161616; }
+.make-more h2 { margin: 0 0 4px; font-size: 22px; }
+.make-more > .muted { margin: 0 0 20px; }
+.make-more-options { display: grid; gap: 18px; margin-bottom: 18px; }
+.make-more .field-label { display: block; margin: 6px 0 8px; font-weight: 600; }
+.make-more .field-label span { color: #8a8a8a; font-weight: 400; }
+.make-more-action { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 18px; }
+.clip-group + .clip-group { margin-top: 32px; }
+.group-title { margin: 0 0 14px; font-size: 14px; font-weight: 600; color: #bdbdbd; letter-spacing: .01em; }
+.jump-make { float: right; text-decoration: none; margin-top: 4px; }
+html { scroll-behavior: smooth; }

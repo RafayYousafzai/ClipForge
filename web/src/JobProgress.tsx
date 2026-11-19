@@ -224,12 +224,12 @@ function Lightbox({ clips, index, select, close }: {
   </dialog>
 }
 
-export function Picker({ job, busy, choose, children, all = false }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void; all?: boolean }) {
-  const available = all ? job.candidates : job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
+export function Picker({ job, busy, choose, children, only, output }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void; only?: number[]; output?: string }) {
+  const available = only ? job.candidates.filter(c => only.includes(c.index)) : job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
   const firstNew = job.new_from ?? 1
   const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
   const previews = moments.map(c => ({ ...c, url: `/media/source/${job.id}` }))
-  const recommended = Math.min(moments.length, job.suggested?.count ?? 1)
+  const recommended = only ? moments.length : Math.min(moments.length, job.suggested?.count ?? 1)
   const top = (n: number) => moments.slice(0, n).map(c => c.index)
   const [selected, setSelected] = useState(() => top(recommended))
   const [preview, setPreview] = useState<number | null>(null)
@@ -240,8 +240,8 @@ export function Picker({ job, busy, choose, children, all = false }: { children?
   if (!moments.length) return <p>All available moments have been rendered.</p>
   return <section className="picker">
     <header className="pick-banner">
-      <h2>AI found {moments.length} {moments.length === 1 ? 'moment' : 'moments'} — recommends {recommended}</h2>
-      <p>{job.suggested?.why}</p>
+      <h2>{only ? `Re-make ${moments.length} ${moments.length === 1 ? 'clip' : 'clips'} as ${output}` : `AI found ${moments.length} ${moments.length === 1 ? 'moment' : 'moments'} — recommends ${recommended}`}</h2>
+      <p>{only ? 'Untick any you don’t need.' : job.suggested?.why}</p>
     </header>
     <div className="section-heading"><div className="quick-picks">{presets.map(([label, n]) => <button key={label} disabled={busy} onClick={() => setSelected(top(n))}>{label}</button>)}</div>{children}</div>
     <div className="candidate-grid">{previews.map(c => <Poster jobId={job.id} key={c.index} clip={c} midpoint={(c.start + c.end) / 2} open={() => setPreview(c.index)}>
@@ -251,29 +251,37 @@ export function Picker({ job, busy, choose, children, all = false }: { children?
     {current >= 0 && <Lightbox clips={previews} index={current}
       select={setPreview} close={() => setPreview(null)} />}
     <div className="render-action"><button className="primary" disabled={busy || !selected.length}
-      onClick={() => choose(selected)}>Render {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
-      <span>≈ {formatDuration(90 * selected.length)}</span></div>
+      onClick={() => choose(selected)}>Make {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
+      <span>{output && <>{output} · </>}≈ {formatDuration(90 * selected.length)}</span></div>
   </section>
 }
 
-export function Results({ job, children }: { job: Detail; children?: ReactNode }) {
+export function Results({ job }: { job: Detail }) {
   const [preview, setPreview] = useState<string | null>(null)
-  const ratio: Record<string, string> = { vertical: '9:16', landscape: '16:9', square: '1:1' }
-  const clips = [...job.clips].sort((a, b) => a.index - b.index || (a.variant ?? '').localeCompare(b.variant ?? ''))
-  const variants = new Set(clips.map(c => c.variant ?? '')).size > 1
+  const ratio: Record<string, string> = { vertical: 'Vertical 9:16', landscape: 'Landscape 16:9', square: 'Square 1:1' }
+  const lang: Record<string, string> = { roman: 'Auto language', english: 'English', native: 'Native script', auto: 'Auto language' }
+  const clips = [...job.clips].sort((a, b) => (a.variant ?? '').localeCompare(b.variant ?? '') || a.index - b.index)
+  const groups = [...new Set(clips.map(c => c.variant ?? ''))]
+  const label = (variant: string) => {
+    const [format, style, captions] = variant ? variant.split('-') : [job.options?.format ?? 'vertical', job.options?.style ?? 'bold', job.options?.captions ?? 'roman']
+    return [ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions].filter(Boolean).join(' · ')
+  }
   const current = clips.findIndex(c => c.url === preview)
   const rendering = job.status === 'rendering'
   const pending = rendering ? (job.selected ?? []).filter(i => !('result' in ([...job.progress].reverse().find(e => e.clip === i) ?? {}))) : []
+  const card = (clip: Detail['clips'][number]) => {
+    const candidate = job.candidates.find(c => c.index === clip.index)
+    return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, duration: candidate?.duration }}
+      midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download />
+  }
   return <section className="results">
-    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{rendering && pending.length > 0 && ` + ${pending.length}`}</span></h2>{children}</div>
+    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{pending.length > 0 && ` + ${pending.length} in progress`}</span></h2></div>
     {!clips.length && !pending.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
-    <div className="clip-grid">{clips.map(clip => {
-      const candidate = job.candidates.find(c => c.index === clip.index)
-      const hook = variants && clip.format ? `${clip.hook} · ${ratio[clip.format] ?? clip.format}` : clip.hook
-      return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, hook, duration: candidate?.duration }}
-        midpoint={candidate && (candidate.start + candidate.end) / 2}
-        open={() => setPreview(clip.url)} download />
-    })}{pending.map(index => {
+    {groups.map(variant => <div className="clip-group" key={variant || 'original'}>
+      {groups.length > 1 && <h3 className="group-title">{label(variant)}</h3>}
+      <div className="clip-grid">{clips.filter(c => (c.variant ?? '') === variant).map(card)}</div>
+    </div>)}
+    {pending.length > 0 && <div className="clip-group"><h3 className="group-title">In progress</h3><div className="clip-grid">{pending.map(index => {
       const candidate = job.candidates.find(c => c.index === index)
       const event = [...job.progress].reverse().find(e => e.clip === index)
       const pct = event?.clip_pct ?? 0
@@ -281,7 +289,7 @@ export function Results({ job, children }: { job: Detail; children?: ReactNode }
         <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
           <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
         <div className="clip-info"><h3>{candidate?.hook}</h3></div></article>
-    })}</div>
+    })}</div></div>}
     {current >= 0 && <Lightbox clips={clips.map((c, i) => ({ ...c, index: i }))} index={current}
       select={i => setPreview(clips[i]?.url ?? null)} close={() => setPreview(null)} />}
   </section>
