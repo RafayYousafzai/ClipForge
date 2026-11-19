@@ -308,8 +308,10 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 header = request.headers.get("authorization", "")
                 if header.lower().startswith("basic "):
                     try:
-                        _, _, given = base64.b64decode(header[6:]).decode().partition(":")
-                        ok = secrets.compare_digest(given, password)
+                        user, _, given = base64.b64decode(header[6:]).decode().partition(":")
+                        want_user = os.environ.get("CLIPFORGE_USER", "")
+                        ok = secrets.compare_digest(given, password) and (
+                            not want_user or secrets.compare_digest(user.strip().lower(), want_user))
                     except Exception:
                         ok = False
                 if not ok:

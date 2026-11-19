@@ -31,15 +31,15 @@ case "$command" in
     # Public temporary link (Cloudflare quick tunnel) protected by a password.
     mkdir -p "$root/work"
     pwfile="$root/work/share-password"
-    [[ -s "$pwfile" ]] || openssl rand -hex 5 > "$pwfile"
+    [[ -s "$pwfile" ]] || echo "clips123" > "$pwfile"
     if running && [[ -z "${CLIPFORGE_PASSWORD:-}" ]]; then "$0" stop >/dev/null; fi
-    CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
+    CLIPFORGE_USER=friend CLIPFORGE_PASSWORD="$(cat "$pwfile")" BROWSER_OPEN=0 "$0" start >/dev/null
     tunnel_log="$root/work/tunnel.log"
     : > "$tunnel_log"
     public=""
     # 1) Cloudflare quick tunnel
     if command -v cloudflared >/dev/null; then
-      nohup cloudflared tunnel --no-autoupdate --url "$url" >> "$tunnel_log" 2>&1 < /dev/null &
+      nohup cloudflared tunnel --no-autoupdate --protocol http2 --url "$url" >> "$tunnel_log" 2>&1 < /dev/null &
       echo $! > "$root/work/tunnel.pid"
       for ((i=0; i<150; i++)); do
         public=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$tunnel_log" | grep -v '//api\.' | head -1 || true)
@@ -63,7 +63,7 @@ case "$command" in
     fi
     if [[ -z "$public" ]]; then tail -n 8 "$tunnel_log" >&2; "$0" stop >/dev/null; exit 1; fi
     echo "Share link: $public"
-    echo "Username:   anything"
+    echo "Username:   friend"
     echo "Password:   $(cat "$pwfile")"
     echo "Stop sharing: ./clipforge stop"
     ;;
