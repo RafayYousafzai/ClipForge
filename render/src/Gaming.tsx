@@ -5,7 +5,7 @@ import type {Box, Segment} from './types';
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
 export function gamingView(shot: Segment, src: string, sw: number, sh: number,
-  width: number, height: number, focus: number, impactAge: number) {
+  width: number, height: number, focus: number, impactAge: number, openingFaces: Box[]) {
   const faces: Band[] = [];
   const layers: React.ReactNode[] = [];
   const cam = shot.facecam;
@@ -21,8 +21,7 @@ export function gamingView(shot: Segment, src: string, sw: number, sh: number,
     const vw = sw * scale, vh = sh * scale;
     const x = clamp(w / 2 - cx * vw + shake, w - (rx + rw) * vw, -rx * vw);
     const y = clamp(h / 2 - cy * vh - shake / 2, h - (ry + rh) * vh, -ry * vh);
-    if (face) {
-      const [fx, fy, fw, fh] = face;
+    for (const [fx, fy, fw, fh] of face ? [face, ...openingFaces] : openingFaces) {
       const a = Math.max(0, y + fy * vh), b = Math.min(h, y + (fy + fh) * vh);
       if (a < b && x + fx * vw < w && x + (fx + fw) * vw > 0) faces.push([top + a - 8, top + b + 8]);
     }

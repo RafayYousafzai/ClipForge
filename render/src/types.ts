@@ -22,6 +22,7 @@ export type ClipProps = {
   durationSec: number;
   segments?: Segment[];
   hookFrame?: number;
+  hookFaces?: Record<string, Box[]>;
   payoffSec?: number;
   crop?: {t: number; x: number}[];
   words: Word[];

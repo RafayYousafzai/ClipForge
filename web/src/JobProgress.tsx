@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
 import { useLayoutEffect, useRef, useState } from 'react'
 
-export type Status = 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled'
-export type Job = { id: string; name: string; created_at: string; status: Status; error: string | null }
+type Upload = { received: number; size: number }
+export type Status = 'uploading' | 'upload_failed' | 'queued' | 'running' | 'awaiting_choice' | 'rendering' | 'interrupted' | 'done' | 'error' | 'cancelled'
+export type Job = { id: string; name: string; created_at: string; status: Status; upload?: Upload; error: string | null }
 type Moment = { index: number; title: string; hook: string; score: number; reason: string }
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
@@ -67,6 +68,29 @@ function ProgressBar({ value, label, moving }: { value: number; label: string; m
     aria-valuemin={0} aria-valuemax={100} aria-valuenow={value}>
     <span style={{ width: `${value}%` }} />
   </div>
+}
+
+function bytes(n: number) {
+  const [unit, factor] = n >= 1e9 ? ['GB', 1e9] as const : n >= 1e6 ? ['MB', 1e6] as const : ['KB', 1e3] as const
+  return `${Number((n / factor).toFixed(1))} ${unit}`
+}
+
+export function uploadPercent(upload: Upload) {
+  return Math.floor(upload.received * 100 / upload.size)
+}
+
+export function UploadProgress({ upload }: { upload: Upload }) {
+  const [start] = useState(() => ({ bytes: upload.received, at: performance.now() }))
+  const rate = (upload.received - start.bytes) * 1000 / Math.max(1, performance.now() - start.at)
+  const seconds = (upload.size - upload.received) / rate
+  const eta = seconds >= 60 ? `${Math.ceil(seconds / 60)} min` : `${Math.ceil(seconds)} sec`
+  const pct = uploadPercent(upload)
+  return <section className="analysis-stage">
+    <h2>Uploading {pct}%</h2>
+    <ProgressBar value={pct} label="Video upload" moving={rate > 0} />
+    <p role="status">{bytes(upload.received)} / {bytes(upload.size)} · {rate > 0 ? `${bytes(rate)}/s · ${eta} left` : 'Estimating speed…'}</p>
+    <p>Keep this tab open until upload finishes.</p>
+  </section>
 }
 
 export function Timeline({ job, children }: { job: Detail; children: ReactNode }) {

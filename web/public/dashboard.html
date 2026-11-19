@@ -473,6 +473,7 @@
         opacity: 0.9;
       }
 
+      .pill.status-uploading,
       .pill.status-running,
       .pill.status-rendering {
         color: var(--accent);
@@ -502,6 +503,7 @@
         background: #7ad98c;
       }
 
+      .pill.status-upload_failed,
       .pill.status-error,
       .pill.status-interrupted {
         color: #d98282;
@@ -723,11 +725,13 @@
       (() => {
         const POLL_MS = 3000;
         const RECENT_LIMIT = 20;
-        const ACTIVE_STATUSES = new Set(["running", "rendering", "queued", "awaiting_choice"]);
-        const RUNNING_STATUSES = new Set(["running", "rendering", "queued"]);
-        const FAILED_STATUSES = new Set(["error", "interrupted"]);
+        const ACTIVE_STATUSES = new Set(["uploading", "running", "rendering", "queued", "awaiting_choice"]);
+        const RUNNING_STATUSES = new Set(["uploading", "running", "rendering", "queued"]);
+        const FAILED_STATUSES = new Set(["error", "interrupted", "upload_failed"]);
 
         const STATUS_LABELS = {
+          uploading: "Uploading",
+          upload_failed: "Upload failed",
           queued: "Queued",
           running: "Running",
           awaiting_choice: "Waiting for pick",
@@ -997,7 +1001,8 @@
           const stageText = formatStage(current && current.stage, job.status);
           let msgText = (current && current.message) || "";
           if (!msgText) {
-            if (job.status === "queued") msgText = "Waiting in queue";
+            if (job.status === "uploading") msgText = "Receiving video";
+            else if (job.status === "queued") msgText = "Waiting in queue";
             else if (job.status === "awaiting_choice") msgText = "Ready for clip selection";
             else if (job.status === "rendering") msgText = "Rendering selected clips";
             else msgText = "Processing";
@@ -1010,7 +1015,10 @@
           setText(r.stageMsg, msgText);
           r.stageSep.classList.toggle("hidden", !msgText);
 
-          const pct = current && typeof current.pct === "number"
+          const upload = detail?.upload ?? job.upload;
+          const pct = job.status === "uploading" && upload?.size
+            ? Math.floor(100 * upload.received / upload.size)
+            : current && typeof current.pct === "number"
             ? clampPct(current.pct)
             : job.status === "awaiting_choice"
               ? 100

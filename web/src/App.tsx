@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { FormEvent } from 'react'
 import './App.css'
+import { originalFile, prepareUpload, transfer } from './upload'
 import { Notifications } from './Notifications'
-import { Analysis, JobSummary, Picker, Results, Timeline } from './JobProgress'
+import { Analysis, JobSummary, Picker, Results, Timeline, UploadProgress, uploadPercent } from './JobProgress'
 import type { Detail, Job, Status } from './JobProgress'
 
 let audio: AudioContext | undefined
@@ -28,7 +29,7 @@ function ding() {
 }
 
 const statusLabel: Record<Status, string> = {
-  queued: 'Queued', running: 'Analyzing', awaiting_choice: 'Choose your clips', rendering: 'Rendering',
+  uploading: 'Uploading', upload_failed: 'Upload failed', queued: 'Queued', running: 'Analyzing', awaiting_choice: 'Choose your clips', rendering: 'Rendering',
   interrupted: 'Interrupted', done: 'Done', error: 'Failed', cancelled: 'Cancelled',
 }
 
@@ -66,7 +67,7 @@ async function read<T,>(url: string, init?: RequestInit): Promise<T> {
   return response.json()
 }
 
-function Studio({ onCreated }: { onCreated: (id: string) => void }) {
+function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void }) {
   const [file, setFile] = useState<File | null>(null)
   const [content, setContent] = useState('auto')
   const [format, setFormat] = useState('vertical')
@@ -96,16 +97,20 @@ function Studio({ onCreated }: { onCreated: (id: string) => void }) {
     e.preventDefault()
     if (busy) return
     if (!file && !url.trim()) { setError('Paste a video link or choose a file to get started.'); return }
-    const data = new FormData()
-    if (file) data.set('file', file)
-    else data.set('url', url.trim())
-    if (chat) data.set('chat', chat)
-    for (const [key, value] of Object.entries({ content, format, clips: count, vibe, length, style, instructions,
-      captions: language === 'auto' ? 'roman' : language })) data.set(key, value)
+    const options = { content, format, clips: count, vibe, length, style, instructions,
+      captions: language === 'auto' ? 'roman' : language }
     enableSound()
     setBusy(true)
     setError('')
     try {
+      if (file) {
+        onCreated(await prepareUpload(file, options, chat), file)
+        return
+      }
+      const data = new FormData()
+      data.set('url', url.trim())
+      if (chat) data.set('chat', chat)
+      for (const [key, value] of Object.entries(options)) data.set(key, value)
       const job = await read<{ id: string }>('/api/jobs', { method: 'POST', body: data })
       onCreated(job.id)
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not submit video.'); setBusy(false) }
@@ -196,6 +201,7 @@ function displayTitle(name: string) {
 }
 
 function stageFor(status: Status) {
+  if (status === 'uploading') return 'upload'
   if (status === 'queued' || status === 'running') return 'analysis'
   if (status === 'awaiting_choice') return 'pick'
   if (status === 'rendering' || status === 'done') return 'clips'
@@ -213,13 +219,16 @@ function CopyLink({ id }: { id: string }) {
     <span role="status" className="copy-feedback">{message}</span></>
 }
 
-function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; newJob: () => void }) {
+function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
+  job: Detail; refresh: () => void; newJob: () => void; transferring: boolean
+  resume: (file: File) => void; uploadError?: string
+}) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'cancel' | 'remove' | null>(null)
-  const live = ['queued', 'running', 'rendering'].includes(job.status)
+  const live = ['uploading', 'queued', 'running', 'rendering'].includes(job.status)
   const previous = useRef(job.status)
-  const pct = job.progress[job.progress.length - 1]?.pct ?? 0
+  const pct = job.status === 'uploading' && job.upload ? uploadPercent(job.upload) : job.progress[job.progress.length - 1]?.pct ?? 0
   useEffect(() => {
     const title = document.title
     document.title = job.status === 'done' ? '✅ Clips ready' : live ? `(${pct}%) ${statusLabel[job.status]}…` : statusLabel[job.status]
@@ -270,8 +279,8 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
         </div>
       </div>
     </header>
-    <div className={done ? undefined : 'job-grid'}>
-      {!done && <aside className="job-rail" aria-label="Job progress and controls">
+    <div className={done || stage === 'upload' ? undefined : 'job-grid'}>
+      {!done && stage !== 'upload' && <aside className="job-rail" aria-label="Job progress and controls">
         <Timeline job={job}>
           <Notifications id={job.id} active={live || job.status === 'awaiting_choice'} />
 
@@ -279,6 +288,23 @@ function JobView({ job, refresh, newJob }: { job: Detail; refresh: () => void; n
       </aside>}
       <section className="job-stage" aria-label={statusLabel[job.status]} key={stage}>
         {(job.error || error) && <p className="notice" role="alert">{error || job.error}</p>}
+        {stage === 'upload' && job.upload && <>
+          <UploadProgress upload={job.upload} />
+          {(uploadError || !transferring) && <label className="field-label">
+            {uploadError && <span role="alert">{uploadError} </span>}Choose the same video to resume this upload.
+            <input type="file" accept="video/*,.mkv,.webm,.mov" onChange={e => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (!file) return
+              if (file.name !== job.name || file.size !== job.upload?.size || !originalFile(job.id, file)) {
+                setError('Choose the original video for this job.')
+                return
+              }
+              setError('')
+              resume(file)
+            }} />
+          </label>}
+        </>}
         {stage === 'analysis' && <Analysis job={job} />}
         {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>{reveal}</Picker>}
         {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>
@@ -305,6 +331,21 @@ export default function App() {
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const refresh = useCallback(() => setRevision(r => r + 1), [])
+  const [transfers, setTransfers] = useState<Record<string, string>>({})
+  async function sendFile(jobId: string, file: File) {
+    setTransfers(previous => ({ ...previous, [jobId]: 'sending' }))
+    try {
+      await transfer(jobId, file)
+      setTransfers(previous => {
+        const next = { ...previous }
+        delete next[jobId]
+        return next
+      })
+      refresh()
+    } catch (err) {
+      setTransfers(previous => ({ ...previous, [jobId]: err instanceof Error ? err.message : 'Upload paused.' }))
+    }
+  }
   const navigate = (next: string) => { window.history.pushState(null, '', next ? `/job/${next}` : '/'); setId(next); window.scrollTo(0, 0) }
   useEffect(() => {
     const changed = () => setId(selectedId())
@@ -359,12 +400,14 @@ export default function App() {
   </div></header>
     <main className={id ? 'workspace job-workspace' : 'workspace'}><div className="editor">
       {error && <p role="alert" className="notice">{error} <button onClick={refresh}>Retry</button>{id && <button onClick={() => navigate('')}>New job</button>}</p>}
-      {!id ? <Studio onCreated={created => {
+      {!id ? <Studio onCreated={(created, file) => {
         sessionJobs.current.add(created)
         try { localStorage.setItem('clipforge:job:' + created, '1') }
         catch { /* The direct link still works with storage disabled. */ }
+        if (file) void sendFile(created, file)
         navigate(created)
-      }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} newJob={() => navigate('')} />
+      }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} transferring={transfers[id] === 'sending'}
+          uploadError={transfers[id] === 'sending' ? undefined : transfers[id]} resume={file => void sendFile(id, file)} newJob={() => navigate('')} />
         : <p aria-live="polite">{error ? 'Job unavailable.' : 'Loading job…'}</p>}
     </div>{!id && <aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
@@ -373,7 +416,7 @@ export default function App() {
         <ul>{jobs.map(j => <li key={j.id}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
           if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(j.id) }
         }}>
-          <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}</span>
+          <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}{j.status === 'uploading' && j.upload && ` ${uploadPercent(j.upload)}%`}</span>
         </a></li>)}</ul>}
     </aside>}</main></>
 }

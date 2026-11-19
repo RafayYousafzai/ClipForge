@@ -99,7 +99,8 @@ class SegmentSamples(TextIOBase):
         return len(text)
 
 
-def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str], None] | None = None) -> list[dict]:
+def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str], None] | None = None,
+               *, gaming: bool = False) -> list[dict]:
     """Returns a flat list of words: {text, start, end}. Cached to disk."""
     if cache.exists():
         words = json.loads(cache.read_text())
@@ -109,11 +110,11 @@ def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str
 
     import mlx_whisper
 
-    # turbo is weak on non-English; use full large-v3 there
-    model = MODEL if language == "en" else "mlx-community/whisper-large-v3-mlx"
+    model = MODEL if language == "en" and not gaming else "mlx-community/whisper-large-v3-mlx"
+    prompt = "GTA, chat, bro, let's go, cops, chase, clip it, clutch, GG." if gaming and language == "en" else None
     with redirect_stdout(SegmentSamples(on_sample)) if on_sample else nullcontext():
         result = mlx_whisper.transcribe(str(audio), path_or_hf_repo=model, word_timestamps=True, verbose=bool(on_sample),
-                                        language=language, task="transcribe", condition_on_previous_text=False)
+                                        language=language, task="transcribe", initial_prompt=prompt, condition_on_previous_text=False)
     words = []
     for seg in result["segments"]:
         for w in seg.get("words", []):

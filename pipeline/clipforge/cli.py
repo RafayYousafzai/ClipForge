@@ -235,7 +235,9 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         log(f"Language detection unavailable ({exc}). Using {language}.")
 
     cache = work / language / "words.json"
-    if not args.lang and not cache.exists() and (work / "words.json").exists():
+    if gaming and language == "en":
+        cache = work / "en-gaming-large-v3" / "words.json"
+    elif not args.lang and not cache.exists() and (work / "words.json").exists():
         cache = work / "words.json"
     cache.parent.mkdir(exist_ok=True)
     progress.emit("transcribe", 12, "Listening to the video", language=language, mixed=mixed)
@@ -248,7 +250,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
             ensure_audio()
         if not cache.exists() and not info.get("has_audio", True):
             cache.write_text("[]")
-        words = transcribe.transcribe(audio, cache, language, sample if progress.path else None)
+        words = transcribe.transcribe(audio, cache, language, sample if progress.path else None, gaming=gaming)
     except Exception as exc:
         if not gaming:
             raise
@@ -273,6 +275,8 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
         chat = hype.fetch_chat(args.video, work)
     key = hype.cache_key(cache, chat)
     hype_file = cache.with_name(f"hype-v1-{key}.json")
+    if gaming and language == "en":
+        key = f"large-v3-{key}"
     map_key = f"{content}-{key}"
     settings = [10, args.cold_open, language, mixed, count, args.min, args.max,
                 args.model, args.instructions, args.vibe, args.editor_model, content, key]
@@ -642,6 +646,13 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
                                    content, args.format, work / f"facecam-v1-{edit_id}.json",
                                    work / "debug" if args.debug_frames else None)
+            if c["hook"]:
+                opening = framing.get("hookFrame", 0)
+                try:
+                    framing["hookFaces"] = facecam.opening_faces(
+                        cut_path, work / f"hook-faces-{edit_id}-{opening}.json", min(total_frames, round(2.5 * FPS)), opening)
+                except Exception as exc:
+                    log(f"  Hook face detection unavailable ({exc}). Using tracked face positions.")
             props = {
                 "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
                 "srcWidth": cut_info["width"],

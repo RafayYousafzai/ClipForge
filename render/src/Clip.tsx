@@ -1,8 +1,8 @@
 import {getInfo} from '@remotion/google-fonts/Montserrat';
-import {useMemo} from 'react';
+import {useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   AbsoluteFill, Audio, Freeze, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
-  spring, staticFile, useCurrentFrame, useVideoConfig,
+  staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
 import {gamingView} from './Gaming';
@@ -43,9 +43,18 @@ type VisualProps = ClipProps & {
   chunks: Word[][];
   transitions: number[];
   keywords: Set<string>;
+  showHook?: boolean;
 };
 
-function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, words, hook,
+function hookCenter(preferred: number, half: number, height: number, faces: Band[], maxShift: number) {
+  if (!half) return undefined;
+  const candidates = [preferred, half, height - half, ...faces.flatMap(([a, b]) => [a - half, b + half])];
+  return candidates.filter(y => Math.abs(y - preferred) <= maxShift && y >= half && y <= height - half &&
+    faces.every(([a, b]) => y + half <= a || y - half >= b))
+    .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))[0];
+}
+
+function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, words, hook, showHook = true,
   cutFrames = [], hypeFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
@@ -101,6 +110,13 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   }
   const src = staticFile(videoSrc);
   const trimBefore = frame === 0 ? hookFrame : 0;
+  const openingFaces = hookFaces?.[frame + (layout === 'single' || layout === 'split' ? trimBefore : 0)] ?? [];
+  function projectFaces(w: number, h: number, left: number, top: number, offset: number, panelHeight: number): Band[] {
+    return openingFaces.flatMap(([x, y, fw, fh]) => {
+      const a = Math.max(0, top + y * h), b = Math.min(panelHeight, top + (y + fh) * h);
+      return left + x * w < width && left + (x + fw) * w > 0 && a < b ? [[offset + a, offset + b]] : [];
+    });
+  }
   function panel(prefix: 'crop' | 'top' | 'bottom', offset: number, panelHeight: number) {
     const scale = Math.max(width / srcWidth, panelHeight / srcHeight) * zoom;
     const w = srcWidth * scale, h = srcHeight * scale;
@@ -118,23 +134,49 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
         position: 'absolute', width: w, height: h, maxWidth: 'none', left, top,
       }}/>
     </div>;
-    return {view, face};
+    const faces = projectFaces(w, h, left, top, offset, panelHeight);
+    if (face) faces.push(face);
+    return {view, faces};
   }
   const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
     ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
   const peakFrame = hypeFrames.filter(f => f <= frame).at(-1)
   const impactAge = peakFrame === undefined ? Infinity : frame - peakFrame
   const game = segment && ['gameplay', 'stack', 'pip'].includes(layout)
-    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment), impactAge) : undefined;
-  const faces = game?.faces ?? panels.flatMap(p => p.face ? [p.face] : []);
+    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment), impactAge, openingFaces) : undefined;
+  let faces = game?.faces ?? panels.flatMap(p => p.faces);
+  if (layout === 'full' || layout === 'wide') {
+    const scale = Math.min(width / srcWidth, height / srcHeight) * (layout === 'full' ? 1 + (zoom - 1) * .25 : 1);
+    const w = srcWidth * scale, h = srcHeight * scale;
+    faces = projectFaces(w, h, (width - w) / 2, (height - h) / 2, 0, height);
+  }
   const active = chunks.find(chunk => chunk[0].start <= time && time < chunk[chunk.length - 1].end);
   const emojiWord = words.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
   const switchIndex = transitions.filter(f => f <= frame).length - 1;
   const switchAge = frame - transitions[switchIndex];
   const strength = switchAge < 4 ? (4 - switchAge) / 4 : 0;
   const blur = switchIndex % 2 === 0 ? strength : 0;
-  const enter = (start: number) => spring({fps, frame: frame - start * fps, config: {damping: 15, stiffness: 280}});
-  const hookEnd = Math.min(1.5, durationInFrames / fps);
+  if (blur && !game && !landscape) {
+    const scale = 1 + blur * .055;
+    faces = faces.map(([a, b]) => [(a - height / 2) * scale + height / 2, (b - height / 2) * scale + height / 2]);
+  }
+  const hookEnd = Math.min(2.5, durationInFrames / fps);
+  const visible = Boolean(hook && showHook && time < hookEnd);
+  const card = useRef<HTMLDivElement>(null);
+  const [cardHeight, setCardHeight] = useState(0);
+  useLayoutEffect(() => {
+    if (!visible || !card.current) return;
+    const node = card.current;
+    const measure = () => setCardHeight(node.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [visible, hook, layout, width, height]);
+  const half = cardHeight ? cardHeight / 2 + 1 : 0;
+  const maxShift = game?.divider ? half + 16 * overlayScale : height;
+  const hookY = visible ? hookCenter(game?.divider || height * .18, half, height, faces, maxShift) : undefined;
+  const captionObstacles: Band[] = hookY === undefined ? faces : [...faces, [hookY - half, hookY + half]];
   const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
   return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: family, fontWeight: 900}}>
@@ -153,21 +195,16 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
     {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
-    <Captions chunk={active} emoji={emojiWord} faces={faces} style={style} family={family}
+    <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
       preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>
-    {hook && time < hookEnd && <div style={{
-      position: 'absolute', top: landscape ? '5%' : game?.divider ? '48%' : '18%', left: landscape ? '4%' : 0,
-      width: landscape ? '70%' : '100%', textAlign: landscape ? 'left' : 'center', perspective: 1200,
-      transform: landscape ? undefined : 'translateY(-50%)',
-    }}>
-      <div style={{
-        display: 'inline-block', maxWidth: '84%', backgroundColor: 'white', color: 'black',
-        padding: `${22 * overlayScale}px ${38 * overlayScale}px`, borderRadius: 30 * overlayScale, fontSize: 66 * 1.3 * overlayScale, lineHeight: 1.12,
-        overflowWrap: 'anywhere', opacity: fade,
-        transform: `rotateX(${-12 * (1 - enter(0))}deg) scale(${1.15 - 0.15 * enter(0)})`,
-      }}>{hook}</div>
-    </div>}
+    {visible && <div ref={card} style={{
+      position: 'absolute', top: hookY ?? 0, left: '50%', transform: 'translate(-50%, -50%)',
+      boxSizing: 'border-box', width: 'max-content', maxWidth: '80%', textAlign: 'center',
+      padding: `${(game ? 10 : 18) * overlayScale}px ${24 * overlayScale}px`, borderRadius: 22 * overlayScale,
+      backgroundColor: 'white', color: 'black', fontSize: (game ? 48 : 74) * overlayScale, lineHeight: 1.12,
+      overflowWrap: 'anywhere', visibility: hookY === undefined ? 'hidden' : 'visible', opacity: fade,
+    }}>{hook}</div>}
     <div style={{position: 'absolute', bottom: 0, left: 0, height: 8, background: 'linear-gradient(90deg, #ffce32, #ff825d, #ff68a7)',
       opacity: 0.85, width: `${100 * (frame + 1) / durationInFrames}%`}}/>
   </AbsoluteFill>;
@@ -191,7 +228,7 @@ export function Clip(props: ClipProps) {
     {visual}
     {durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
       opacity: interpolate(frame, [loopStart, durationInFrames - 1], [0, 1], clamp),
-    }}><Freeze frame={0}>{visual}</Freeze></AbsoluteFill>}
+    }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions} showHook={false}/></Freeze></AbsoluteFill>}
     {props.videoSrc && <Audio src={staticFile(props.videoSrc)}/>}
     {cues.map(cue => <Sequence key={cue.frame} from={cue.frame} durationInFrames={fps}>
       <Audio src={staticFile(`sfx/${cue.name}.wav`)} volume={cue.volume}/>

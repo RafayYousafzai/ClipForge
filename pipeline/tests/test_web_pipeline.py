@@ -28,6 +28,36 @@ class WebPipelineTest(unittest.TestCase):
         output.write("other output\n[00:02.000 --> 00:03.500] Second line\n")
         self.assertEqual([c.args[0] for c in report.call_args_list], ["A line as it arrives", "Second line"])
 
+    def test_english_gaming_upgrades_transcript_once(self) -> None:
+        src = self.root / "game.mp4"
+        src.write_bytes(b"stream")
+        work = cli.WORK_DIR / f"game-{cli.file_id(src)}"
+        (work / "en").mkdir(parents=True)
+        legacy = work / "en/words.json"
+        legacy.write_text("[]")
+        (work / "language-decision.json").write_text('{"v":2,"language":"en","mixed":false}')
+        whisper = Mock()
+        whisper.transcribe.return_value = {"segments": [{"words": [{"word": "GTA", "start": 0, "end": 1}]}]}
+        self.enterContext(patch.dict(sys.modules, mlx_whisper=whisper))
+        self.enterContext(patch.object(cli.media, "probe", return_value={"duration": 10}))
+        self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
+        self.enterContext(patch.object(cli.signals, "detect_reactions", return_value=[]))
+        self.enterContext(patch.object(cli.hype, "analyze", return_value={"peaks": []}))
+        self.enterContext(patch("clipforge.select_clips.ask_claude", return_value={
+            "clips": [], "suggested": {"count": 0, "vibe": "auto", "why": "Quiet"}, "moment_map": [
+                {"start": 0, "summary": "Quiet", "scores": {v: 20 for v in cli.moments.GAMING_VIBES[1:]}}]}))
+        self.enterContext(patch.object(sys, "argv", ["clipforge", str(src), "--content", "gaming", "--select-only"]))
+        for _ in range(2):
+            with redirect_stdout(StringIO()):
+                cli.main()
+        whisper.transcribe.assert_called_once()
+        options = whisper.transcribe.call_args.kwargs
+        self.assertEqual(options["path_or_hf_repo"], "mlx-community/whisper-large-v3-mlx")
+        self.assertIn("GTA", options["initial_prompt"])
+        snapshot = json.loads((work / "clips.json").read_text())
+        self.assertEqual(json.loads((work / snapshot["words_file"]).read_text())[0]["text"], "GTA")
+        self.assertEqual(legacy.read_text(), "[]")
+
     def test_download_reuses_mp4(self) -> None:
         def download(command: list[str], **kwargs: object) -> None:
             self.assertIn("[height<=1080]", command[command.index("-f") + 1])

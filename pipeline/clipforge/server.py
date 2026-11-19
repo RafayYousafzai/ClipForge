@@ -1,4 +1,5 @@
 """Local web app and its persistent, single-worker CLI queue."""
+import asyncio
 import fcntl
 import json
 import mimetypes
@@ -19,10 +20,10 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, Field, Json, StrictInt
 
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path
@@ -30,6 +31,26 @@ from .moments import VIBES
 
 ROOT = Path(__file__).resolve().parents[2]
 LENGTHS = {"short": (15, 30), "medium": (30, 45), "long": (45, 90)}
+CHUNK_SIZE = 8 * 1024 * 1024
+UPLOAD_TIMEOUT = 30 * 60
+
+
+class UploadRequest(BaseModel):
+    name: str
+    size: Annotated[StrictInt, Field(gt=0)]
+    content: Literal["auto", "talk", "gaming"] = "auto"
+    format: Literal["vertical", "landscape", "square"] = "vertical"
+    clips: Annotated[str, Field(pattern=r"^(auto|[1-9]|10)$")] = "auto"
+    vibe: str = "auto"
+    length: Literal["short", "medium", "long"] = "medium"
+    style: Literal["bold", "clean", "neon"] = "bold"
+    captions: Literal["roman", "native", "english"] = "roman"
+    instructions: str = ""
+
+
+def video_name(name: str) -> str:
+    leaf = Path(name.replace("\\", "/")).name
+    return "video" if leaf in ("", ".", "..") else leaf
 
 
 class RenderRequest(BaseModel):
@@ -62,6 +83,7 @@ class JobQueue:
         (root / "output").mkdir(exist_ok=True)
         self.changed = threading.Condition()
         self.jobs: dict[str, dict] = {}
+        self.incoming: dict[str, int] = {}
         self.active: subprocess.Popen | None = None
         self.stopping = False
         self.keys = vapid_keys(root / "work/vapid.json")
@@ -79,6 +101,11 @@ class JobQueue:
             for job in self.jobs.values():
                 if job["status"] in ("running", "rendering"):
                     job.update(status="interrupted", error="The server stopped during this job.")
+                if job["status"] == "uploading":
+                    target = Path(job["source"])
+                    if target.is_file() and target.stat().st_size == job["upload"]["size"]:
+                        self.queue_upload(job)
+            self.expire_uploads()
             self.save()
         self.worker.start()
 
@@ -134,17 +161,100 @@ class JobQueue:
             if status in TITLES:
                 self.push_worker.submit(self.send, job["id"], subscription, TITLES[status])
 
-    def enqueue(self, job_id: str, name: str, source: str, options: dict) -> None:
+    def enqueue(self, job_id: str, name: str, source: str, options: dict, size: int | None = None) -> None:
         with self.changed:
             self.jobs[job_id] = {"id": job_id, "name": name, "source": source, "options": options,
                                  "status": "queued", "queued_at": time.time(), "error": None,
                                  "created_at": datetime.now(timezone.utc).isoformat()}
+            if size is not None:
+                job = self.jobs[job_id]
+                job.pop("queued_at")
+                job.update(status="uploading", upload={"received": 0, "size": size}, last_chunk=time.time())
             try:
                 self.save()
             except OSError:
                 del self.jobs[job_id]
                 raise
             self.changed.notify()
+
+    def expire_uploads(self) -> None:
+        with self.changed:
+            expired = False
+            for job in self.jobs.values():
+                if job["status"] == "uploading" and time.time() - job["last_chunk"] >= UPLOAD_TIMEOUT:
+                    job.update(status="upload_failed", error="Upload expired after 30 minutes of inactivity.")
+                    expired = True
+            if expired:
+                self.save()
+
+    @staticmethod
+    def queue_upload(job: dict) -> None:
+        job["upload"]["received"] = job["upload"]["size"]
+        job.update(status="queued", queued_at=time.time())
+
+    def upload_state(self, job_id: str) -> dict:
+        job = self.get(job_id)
+        if "upload" not in job:
+            raise HTTPException(404, "Upload not found.")
+        return {"id": job_id, "status": job["status"], **job["upload"]}
+
+    async def receive(self, job_id: str, offset: int, request: Request) -> dict:
+        with self.changed:
+            self.expire_uploads()
+            state = self.upload_state(job_id)
+            job = self.get(job_id)
+            if state["status"] != "uploading" or offset != state["received"] or job_id in self.incoming:
+                raise HTTPException(409, "Check the current upload offset.")
+            limit = min(CHUNK_SIZE, state["size"] - offset)
+            target = Path(job["source"])
+            part = target.with_name(target.name + ".part")
+            self.incoming[job_id] = offset
+        try:
+            with part.open("r+b") as output:
+                # A disconnected or interrupted request can leave an unacknowledged suffix.
+                if output.seek(0, os.SEEK_END) < offset:
+                    raise HTTPException(409, "Partial file is shorter than its saved offset.")
+                output.truncate(offset)
+                output.seek(offset)
+                async for block in request.stream():
+                    with self.changed:
+                        if job["status"] != "uploading":
+                            raise HTTPException(409, "Upload is no longer active.")
+                        if output.tell() + len(block) > offset + limit:
+                            raise HTTPException(413, "Chunk exceeds the remaining size or 8 MiB limit.")
+                        output.write(block)
+                        self.incoming[job_id] = output.tell()
+                        job["last_chunk"] = time.time()
+                received = output.tell()
+            if received == offset:
+                raise HTTPException(422, "Empty upload chunk.")
+            with self.changed:
+                if job["status"] != "uploading":
+                    raise HTTPException(409, "Upload is no longer active.")
+                complete = received == state["size"]
+                if complete:
+                    part.replace(target)
+                    self.queue_upload(job)
+                else:
+                    job["upload"]["received"] = received
+                try:
+                    self.save()
+                except OSError:
+                    if complete:
+                        target.replace(part)
+                        job.update(status="uploading")
+                        job.pop("queued_at", None)
+                    job["upload"]["received"] = offset
+                    raise
+                self.changed.notify()
+                return self.upload_state(job_id)
+        finally:
+            with self.changed:
+                self.incoming.pop(job_id, None)
+                if job["status"] == "uploading" and job["upload"]["received"] == offset and part.exists():
+                    with part.open("r+b") as output:
+                        if output.seek(0, os.SEEK_END) > offset:
+                            output.truncate(offset)
 
     def next_job(self) -> dict | None:
         waiting = (j for j in self.jobs.values() if j["status"] == "queued"
@@ -343,9 +453,11 @@ class JobQueue:
             raise HTTPException(404, "Job not found.")
         return self.jobs[job_id]
 
-    @staticmethod
-    def summary(job: dict) -> dict:
-        return {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions")}
+    def summary(self, job: dict) -> dict:
+        result = {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions", "last_chunk")}
+        if job["status"] == "uploading" and job["id"] in self.incoming:
+            result["upload"] = {**job["upload"], "received": self.incoming[job["id"]]}
+        return result
 
     def detail(self, job_id: str) -> dict:
         with self.changed:
@@ -372,7 +484,7 @@ class JobQueue:
     def delete(self, job_id: str, action: str | None) -> dict:
         with self.changed:
             job = self.get(job_id)
-            live = job["status"] in ("queued", "running", "rendering")
+            live = job["status"] in ("uploading", "queued", "running", "rendering")
             if action and action != ("cancel" if live else "remove"):
                 raise HTTPException(409, "Job status changed. Refresh and try again.")
             if live:
@@ -416,9 +528,17 @@ def create_app(root: Path = ROOT) -> FastAPI:
             queue = JobQueue(root, lock.fileno())
             queue.start()
             app.state.queue = queue
+            async def sweep_uploads() -> None:
+                while True:
+                    await asyncio.sleep(30)
+                    queue.expire_uploads()
+
+            sweeper = asyncio.create_task(sweep_uploads())
             try:
                 yield
             finally:
+                sweeper.cancel()
+                await asyncio.gather(sweeper, return_exceptions=True)
                 queue.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -429,7 +549,6 @@ def create_app(root: Path = ROOT) -> FastAPI:
         import base64
         import secrets
 
-        from fastapi import Request
         from fastapi.responses import Response
 
         @app.middleware("http")
@@ -453,6 +572,50 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.get("/api/status")
     def status() -> dict:
         return {"pid": os.getpid()}
+
+    def create_upload(data: UploadRequest, chat: UploadFile | None = None) -> dict:
+        if data.vibe not in VIBES:
+            raise HTTPException(422, "Unknown vibe.")
+        name = video_name(data.name)
+        if "\x00" in name or len(os.fsencode(name + ".part")) > 255:
+            raise HTTPException(422, "Invalid video filename.")
+        job_id = uuid.uuid4().hex
+        folder = root / "input/uploads" / job_id
+        run = app.state.queue.runs / job_id
+        folder.mkdir(parents=True)
+        try:
+            (folder / (name + ".part")).touch()
+            if chat:
+                run.mkdir()
+                with (run / "chat.json").open("xb") as output:
+                    shutil.copyfileobj(chat.file, output, length=1024 * 1024)
+            options = data.model_dump(exclude={"name", "size"}) | {"chat": bool(chat)}
+            app.state.queue.enqueue(job_id, name, str(folder / name), options, data.size)
+        except Exception:
+            shutil.rmtree(folder)
+            if run.exists():
+                shutil.rmtree(run)
+            raise
+        return {"id": job_id, "received": 0, "size": data.size, "status": "uploading"}
+
+    @app.post("/api/uploads", status_code=201)
+    def begin_upload(data: UploadRequest) -> dict:
+        return create_upload(data)
+
+    @app.post("/api/uploads/with-chat", status_code=201)
+    def begin_chat_upload(metadata: Annotated[Json[UploadRequest], Form()], chat: UploadFile) -> dict:
+        return create_upload(metadata, chat)
+
+    @app.get("/api/uploads/{job_id}")
+    def upload_offset(job_id: str) -> dict:
+        queue = app.state.queue
+        with queue.changed:
+            queue.expire_uploads()
+            return queue.upload_state(job_id)
+
+    @app.put("/api/uploads/{job_id}")
+    async def upload_chunk(job_id: str, offset: int, request: Request) -> dict:
+        return await app.state.queue.receive(job_id, offset, request)
 
     @app.post("/api/jobs", status_code=202)
     def submit(file: Annotated[UploadFile | None, File()] = None,
@@ -490,9 +653,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 with (run / "chat.json").open("xb") as output:
                     shutil.copyfileobj(chat.file, output, length=1024 * 1024)
             if file:
-                name = Path((file.filename or "video").replace("\\", "/")).name
-                if name in ("", ".", ".."):
-                    name = "video"
+                name = video_name(file.filename or "video")
                 upload.mkdir(parents=True)
                 target = upload / name
                 with target.open("xb") as output:

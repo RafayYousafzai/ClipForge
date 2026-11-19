@@ -1,3 +1,4 @@
+import asyncio
 import json
 import signal
 import tempfile
@@ -7,7 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import Request
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 from pywebpush import WebPushException
 from requests import Response
 
@@ -81,6 +84,88 @@ class ServerTest(unittest.TestCase):
                 "candidates": [{"index": i, "title": f"Comedy {i}", "hook": "Wait for it", "score": 95 - i,
                                 "reason": "Strong finish", "start": i * 30, "end": i * 30 + 20, "duration": 20}
                                for i in range(1, n + 1)]}
+
+    def test_resumable_upload_history_offsets_and_final_queue(self) -> None:
+        data = {"name": "../game.mov", "size": 8, "content": "gaming", "format": "square", "clips": "3"}
+        response = self.client.post("/api/uploads/with-chat", data={"metadata": json.dumps(data)},
+                                    files={"chat": ("chat.json", b"[]")})
+        self.assertEqual(response.status_code, 201, response.text)
+        job_id = response.json()["id"]
+        url = f"/api/uploads/{job_id}"
+        history, = self.client.get("/api/jobs").json()
+        self.assertEqual((history["status"], history["upload"]), ("uploading", {"received": 0, "size": 8}))
+        part = self.root / "input/uploads" / job_id / "game.mov.part"
+        self.assertEqual(self.client.put(url + "?offset=0", content=b"abc").json()["received"], 3)
+        self.assertEqual(part.read_bytes(), b"abc")
+        self.assertEqual(self.client.put(url + "?offset=0", content=b"abc").status_code, 409)
+        self.assertEqual(self.client.put(url + "?offset=3", content=b"too long").status_code, 413)
+        self.assertEqual(self.client.get(url).json()["received"], 3)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json()["upload"]["received"], 3)
+        self.assertFalse(self.processes)
+        # Simulate an unacknowledged suffix left by a process interruption.
+        with part.open("ab") as output:
+            output.write(b"old")
+        self.assertEqual(self.client.put(url + "?offset=3", content=b"defgh").json()["status"], "queued")
+        self.await_status(job_id, "running")
+        self.assertEqual(self.client.put(url + "?offset=3", content=b"defgh").status_code, 409)
+        self.assertEqual(self.client.get(url).json()["received"], 8)
+        self.assertFalse(part.exists())
+        self.assertEqual(part.with_suffix("").read_bytes(), b"abcdefgh")
+        process, = self.processes
+        self.assertIn(str(part.with_suffix("")), process.command)
+        self.assertIn("square", process.command)
+        self.assertIn("gaming", process.command)
+        self.assertEqual(Path(process.command[process.command.index("--chat") + 1]).read_bytes(), b"[]")
+
+    def test_live_partial_chunk_and_disconnect(self) -> None:
+        job_id = self.client.post("/api/uploads", json={"name": "a.mov", "size": 8}).json()["id"]
+        url = f"/api/uploads/{job_id}"
+        queue = self.client.app.state.queue
+
+        async def disconnect() -> None:
+            waiting = asyncio.Event()
+            close = asyncio.Event()
+            first = True
+
+            async def receive() -> dict:
+                nonlocal first
+                if first:
+                    first = False
+                    return {"type": "http.request", "body": b"abc", "more_body": True}
+                waiting.set()
+                await close.wait()
+                return {"type": "http.disconnect"}
+
+            request = Request({"type": "http"}, receive)
+            pending = asyncio.create_task(queue.receive(job_id, 0, request))
+            await waiting.wait()
+            try:
+                self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json()["upload"]["received"], 3)
+                self.assertEqual(self.client.get(url).json()["received"], 0)
+                self.assertEqual(self.client.put(url + "?offset=0", content=b"other").status_code, 409)
+            finally:
+                close.set()
+                with self.assertRaises(ClientDisconnect):
+                    await pending
+
+        asyncio.run(disconnect())
+        part = self.root / "input/uploads" / job_id / "a.mov.part"
+        self.assertEqual(part.read_bytes(), b"")
+        self.assertEqual(self.client.put(url + "?offset=0", content=b"retry").json()["received"], 5)
+
+    def test_upload_expiry_and_size_limit(self) -> None:
+        url = "/api/uploads"
+        for invalid in (0, -1, True):
+            self.assertEqual(self.client.post(url, json={"name": "a.mov", "size": invalid}).status_code, 422)
+        job_id = self.client.post(url, json={"name": "a.mov", "size": 3_000_000_000}).json()["id"]
+        chunk = f"{url}/{job_id}?offset=0"
+        self.assertEqual(self.client.put(chunk, content=b"").status_code, 422)
+        with patch("clipforge.server.CHUNK_SIZE", 4):
+            self.assertEqual(self.client.put(chunk, content=b"12345").status_code, 413)
+        with patch("clipforge.server.time.time", return_value=time.time() + 1801):
+            self.assertEqual(self.client.put(chunk, content=b"123").status_code, 409)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}").json()["status"], "upload_failed")
+        self.assertFalse(self.processes)
 
     def test_chat_upload_and_gaming_options_reach_cli(self) -> None:
         response = self.client.post("/api/jobs", files={"chat": ("replay.json", b'{"comments":[]}')},

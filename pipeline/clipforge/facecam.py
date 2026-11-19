@@ -31,6 +31,46 @@ class Sample:
     motion: np.ndarray
 
 
+def detect_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN) -> list[Box]:
+    h, w = frame.shape[:2]
+    scale = min(1440 / max(w, h), 2.)
+    view = cv2.resize(frame, None, fx=scale, fy=scale)
+    vh, vw = view.shape[:2]
+    detector.setInputSize((vw, vh))
+    _, rows = detector.detect(view)
+    faces = []
+    for row in rows if rows is not None else ():
+        x, y, bw, bh = row[:4]
+        left, top = max(0., float(x / vw)), max(0., float(y / vh))
+        right, bottom = min(1., float((x + bw) / vw)), min(1., float((y + bh) / vh))
+        if right > left and bottom > top:
+            faces.append((left, top, right - left, bottom - top))
+    return faces
+
+
+def opening_faces(path: Path, cache: Path, frames: int, hook_frame: int) -> dict:
+    """Every displayed hook frame, including the optional opening freeze frame."""
+    if cache.is_file():
+        return json.loads(cache.read_text())
+    detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.65)
+    cap = cv2.VideoCapture(str(path))
+    boxes = {}
+    try:
+        for i in sorted(set(range(frames)) | {hook_frame}):
+            if i >= frames:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ok, frame = cap.read()
+            if not ok:
+                raise ValueError(f"Cannot read hook frame {i}")
+            faces = detect_faces(frame, detector)
+            if faces:
+                boxes[str(i)] = faces
+    finally:
+        cap.release()
+    save_json(cache, boxes)
+    return boxes
+
+
 def sample_video(path: Path, count: int) -> list[Sample]:
     detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.65)
     cap = cv2.VideoCapture(str(path))
@@ -47,18 +87,7 @@ def sample_video(path: Path, count: int) -> list[Sample]:
             if not ok:
                 continue
             h, w = frame.shape[:2]
-            scale = min(1440 / max(w, h), 2.)
-            view = cv2.resize(frame, None, fx=scale, fy=scale)
-            vh, vw = view.shape[:2]
-            detector.setInputSize((vw, vh))
-            _, rows = detector.detect(view)
-            faces = []
-            for row in rows if rows is not None else ():
-                x, y, bw, bh = row[:4]
-                left, top = max(0., float(x / vw)), max(0., float(y / vh))
-                right, bottom = min(1., float((x + bw) / vw)), min(1., float((y + bh) / vh))
-                if right > left and bottom > top:
-                    faces.append((left, top, right - left, bottom - top))
+            faces = detect_faces(frame, detector)
             # A short baseline also catches motion in frames duplicated during 30 fps editing.
             size = (max(1, round(w * 384 / max(w, h))), max(1, round(h * 384 / max(w, h))))
             gray = cv2.cvtColor(cv2.resize(frame, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
