@@ -93,7 +93,7 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
   return <section className="library" id="your-videos">
     <div className="library-head"><h2>Your videos</h2>
       {free !== null && <span className={free < 10e9 ? 'disk low' : 'disk'}>{gb(free)} free{free < 10e9 && ' — delete videos you no longer need'}</span>}</div>
-    <p className="muted">Reuse a video without uploading again. Clips are deleted after 1 hour; videos stay until you delete them.</p>
+    <p className="muted">Reuse a video without uploading again. Clips and videos stay until you delete them.</p>
     <div className="library-list">{videos.map(v => <article key={v.key} className={`video-row ${selected === v.key ? 'chosen' : ''}`}>
       <div className="video-meta"><strong title={v.name}>{displayTitle(v.name)}</strong>
         <span>{clock(v.duration)} · {gb(v.size)} · {new Date(v.added * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{v.jobs ? ` · ${v.jobs} ${v.jobs === 1 ? 'job' : 'jobs'}` : ''}</span></div>
@@ -282,7 +282,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   }, [job.expires_at])
   const seconds = (job.expires_at ?? 0) - now / 1000
   const remaining = seconds < 60 ? 'less than a minute' : `${Math.ceil(seconds / 60)} min`
-  const retention = "Clips are kept for 1 hour after they're ready."
+  const retention = 'Clips are kept until you remove this job.'
   const notice = job.expires_at == null ? retention
     : `⏳ These clips are deleted automatically in ${remaining} — download the ones you want.`
   const previous = useRef(job.status)
