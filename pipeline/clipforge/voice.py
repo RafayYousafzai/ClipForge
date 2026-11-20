@@ -152,6 +152,13 @@ def diarize(audio: Path, words: list[dict]) -> list[dict]:
             else:
                 regions.append((start, end))
         encoder = _encoder()
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        if device != "cpu":
+            try:
+                encoder.mods.to(device)
+                encoder.device = device
+            except Exception:  # noqa: BLE001 - fall back to CPU if MPS cannot host the model
+                device = "cpu"
         windows = []
         for start, end in regions:
             last = max(start, end - WINDOW)
@@ -159,13 +166,13 @@ def diarize(audio: Path, words: list[dict]) -> list[dict]:
                 windows.append((offset, min(end, offset + WINDOW)))
         embeddings = []
         with torch.inference_mode():
-            for i in range(0, len(windows), 16):
+            for i in range(0, len(windows), 64):
                 batch = []
-                for start, end in windows[i:i + 16]:
+                for start, end in windows[i:i + 64]:
                     source.seek(start)
                     samples = source.read(end - start, dtype="float32")
                     batch.append(np.pad(samples, (0, WINDOW - len(samples))))
-                encoded = encoder.encode_batch(torch.from_numpy(np.stack(batch)))
+                encoded = encoder.encode_batch(torch.from_numpy(np.stack(batch)).to(device))
                 embeddings.extend(encoded.reshape(len(batch), -1).cpu().numpy())
     labels = speaker_labels(np.stack(embeddings))
     centers = np.array([(a + b) / (2 * RATE) for a, b in windows])
