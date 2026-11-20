@@ -32,5 +32,11 @@ export type ClipProps = {
   hypeFrames?: number[];
   cutFrames?: number[];
   style?: 'bold' | 'clean' | 'neon';
+  onsetFrames?: number[];
+  emphasisFrames?: number[];
+  reactionFrames?: number[];
+  effects?: 'calm' | 'balanced' | 'hype';
+  speech?: [number, number][];
+  brand?: {name: string; font: 'Montserrat' | 'Arial' | 'Georgia' | 'Verdana'; primary: string; accent: string; handle: string; logoSrc?: string};
   musicSrc?: string | null;
 };

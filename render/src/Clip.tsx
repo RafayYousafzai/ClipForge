@@ -1,12 +1,13 @@
 import {getInfo} from '@remotion/google-fonts/Montserrat';
 import {useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
-  AbsoluteFill, Audio, Freeze, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
+  AbsoluteFill, Audio, Img, Freeze, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
   staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
 import {activeCaption, chunkWords} from './timeline';
 import {gamingView} from './Gaming';
+import {intensity, musicGain, scheduleEffects, type Effect} from './effects';
 import {soundCues} from './sound';
 import type {ClipProps, Segment, Word} from './types';
 
@@ -27,7 +28,7 @@ const grain = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://
 
 type VisualProps = ClipProps & {
   chunks: Word[][];
-  transitions: number[];
+  events: Effect[];
   keywords: Set<string>;
   showOverlays?: boolean;
 };
@@ -40,45 +41,31 @@ function hookCenter(preferred: number, half: number, height: number, faces: Band
     .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))[0];
 }
 
-function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, words, hook, showOverlays = true,
-  replayFrames, cutFrames = [], hypeFrames = [], style = 'bold', chunks, transitions, keywords}: VisualProps) {
+function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, hook, showOverlays = true,
+  replayFrames, onsetFrames, effects = 'balanced', brand, style = 'bold', chunks, events, keywords}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
   const replaying = replayFrames && frame >= replayFrames[0] && frame < replayFrames[1];
-  const replayZoom = replaying ? interpolate(frame - replayFrames[0], [0, .22 * fps], [1, 1.12], clamp) : 1;
-  const beats = useMemo(() => {
-    const events = [0];
-    const marked = words.filter(w => w.marked ?? keywords.has(normalize(w.text)));
-    for (const next of [...marked.map(w => Math.round(w.start * fps)), durationInFrames]) {
-      while (events[events.length - 1] + fps * 4 < next) events.push(events[events.length - 1] + fps * 4);
-      if (next < durationInFrames && next > events[events.length - 1]) events.push(next);
-    }
-    return events;
-  }, [words, keywords, fps, durationInFrames]);
-  const zoomEvents = useMemo(() => {
-    const accents = new Set(words.filter(w => w.marked ?? keywords.has(normalize(w.text)))
-      .map(w => Math.round(w.start * fps)));
-    const events: {frame: number; kind: 'push' | 'punch' | 'reset'}[] = [];
-    const cuts = new Set(cutFrames);
-    for (const f of [...new Set([...beats, ...cutFrames])].sort((a, b) => a - b)) {
-      const last = events.at(-1)?.kind;
-      if ((cuts.has(f) || events.length % 4 === 3) && last !== 'reset' && !accents.has(f)) {
-        events.push({frame: f, kind: 'reset'});
-        continue;
-      }
-      const preferred = accents.has(f) ? 'punch' : 'push';
-      events.push({frame: f, kind: preferred === last ? 'reset' : preferred});
-    }
-    return events;
-  }, [beats, cutFrames, words, keywords, fps]);
-  const event = zoomEvents.filter(e => e.frame <= frame).at(-1)!;
-  const age = frame - event.frame;
-  const zoom = event.kind === 'reset' ? 1 : event.kind === 'punch'
-    ? interpolate(age, [0, 4], [1, 1.15], clamp)
-    : interpolate(age, [0, 3 * fps], [1, 1.08], clamp);
+  const power = intensity[effects];
+  const event = showOverlays ? events.filter(e => e.frame <= frame).at(-1) : undefined;
+  const age = event ? (frame - event.frame) / fps : 0;
+  const kind = event?.kind;
+  const attack = Math.min(1, age / (kind === 'reaction' ? .17 : .09));
+  const rise = kind === 'reaction' ? Math.sin(attack * Math.PI / 2) : 1 - (1 - attack) ** 3;
+  const punch = (kind === 'punch' || kind === 'reaction') ? rise * Math.max(0, 1 - Math.max(0, age - .2) / .5) : 0;
   const segment = segments?.find(s => s.start <= time && time < s.end);
   const layout = segment?.layout ?? (segments ? 'wide' : 'single');
+  const gaming = ['gameplay', 'stack', 'pip'].includes(layout);
+  const shake = !gaming && kind === 'shake' ? Math.max(0, 1 - age / .35) * power : 0;
+  const transition = Math.max(0, 1 - age / .16) * power;
+  const whip = kind === 'whip' ? transition : 0;
+  const onset = onsetFrames?.filter(f => f <= frame).at(-1);
+  const pulse = showOverlays && onset !== undefined ? Math.max(0, 1 - (frame - onset) / (.14 * fps)) : 0;
+  const replayZoom = replaying ? interpolate(frame - replayFrames[0], [0, .22 * fps], [1, 1 + .12 * power], clamp) : 1;
+  const zoom = replayZoom + punch * .13 * power + shake * .045 + whip * .06 + pulse * .014 * power;
+  const shift = (whip * .022 + shake * .009 * Math.cos(age * 115)) * width;
+  const captionFamily = brand ? `"${brand.font}", ${family}` : family;
   const landscape = format === 'landscape';
   const overlayScale = Math.min(width / 1080, height / 1920);
   const legacyCenter = crop.length > 1
@@ -106,7 +93,7 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     });
   }
   function panel(prefix: 'crop' | 'top' | 'bottom', offset: number, panelHeight: number) {
-    const scale = Math.max(width / srcWidth, panelHeight / srcHeight) * zoom;
+    const scale = Math.max(width / srcWidth, panelHeight / srcHeight);
     const w = srcWidth * scale, h = srcHeight * scale;
     const cy = position(`${prefix}Y`, segment);
     const left = Math.min(0, Math.max(width - w, width / 2 - w * position(`${prefix}X`, segment)));
@@ -128,26 +115,18 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   }
   const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
     ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
-  const peakFrame = hypeFrames.filter(f => f <= frame).at(-1)
-  const impactAge = peakFrame === undefined ? Infinity : frame - peakFrame
-  const game = segment && ['gameplay', 'stack', 'pip'].includes(layout)
-    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment), impactAge, openingFaces) : undefined;
+  const game = segment && gaming
+    ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment),
+      kind === 'shake' ? age * fps : Infinity, openingFaces, power) : undefined;
   let faces = game?.faces ?? panels.flatMap(p => p.faces);
   if (layout === 'full' || layout === 'wide') {
-    const scale = Math.min(width / srcWidth, height / srcHeight) * (layout === 'full' ? 1 + (zoom - 1) * .25 : 1);
+    const scale = Math.min(width / srcWidth, height / srcHeight);
     const w = srcWidth * scale, h = srcHeight * scale;
     faces = projectFaces(w, h, (width - w) / 2, (height - h) / 2, 0, height);
   }
   const active = activeCaption(chunks, time);
-  const emojiWord = active?.filter(w => w.emoji && w.start <= time && time < w.start + .75).at(-1);
-  const switchIndex = transitions.filter(f => f <= frame).length - 1;
-  const switchAge = frame - transitions[switchIndex];
-  const strength = switchAge < 4 ? (4 - switchAge) / 4 : 0;
-  const blur = switchIndex % 2 === 0 ? strength : 0;
-  if (blur && !game && !landscape) {
-    const scale = 1 + blur * .055;
-    faces = faces.map(([a, b]) => [(a - height / 2) * scale + height / 2, (b - height / 2) * scale + height / 2]);
-  }
+  const emojiWord = kind === 'sticker' && age < .75 ? event?.word : undefined;
+  faces = faces.map(([a, b]) => [(a - height / 2) * zoom + height / 2, (b - height / 2) * zoom + height / 2]);
   const hookEnd = Math.min(2.5, durationInFrames / fps);
   const visible = Boolean(hook && showOverlays && time < hookEnd);
   const card = useRef<HTMLDivElement>(null);
@@ -167,12 +146,11 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   const captionObstacles: Band[] = hookY === undefined ? faces : [...faces, [hookY - half, hookY + half]];
   const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
-  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: family, fontWeight: 900}}>
-    {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${blur * 6}px)`,
-      transform: `scale(${replayZoom * (game || landscape ? 1 : 1 + blur * .055)})`}}>
+  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: captionFamily, fontWeight: 900}}>
+    {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${whip * 6}px)`,
+      transform: `translateX(${shift}px) scale(${zoom})`}}>
       {game?.view}
-      {layout === 'full' && <OffthreadVideo muted src={src} style={{width, height, objectFit: 'contain',
-        transform: `scale(${1 + (zoom - 1) * .25})`}}/>}
+      {layout === 'full' && <OffthreadVideo muted src={src} style={{width, height, objectFit: 'contain'}}/>}
       {layout === 'wide' && <>
         <OffthreadVideo muted src={src} style={{width, height, objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>
         <OffthreadVideo muted src={src} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
@@ -183,8 +161,8 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
     <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
     {replaying && <AbsoluteFill style={{background: 'radial-gradient(ellipse, transparent 45%, rgba(0,0,0,.24))'}}/>}
     <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
-    {switchIndex % 2 === 1 && strength > 0 && <AbsoluteFill style={{background: 'white', opacity: strength * .39}}/>}
-    {showOverlays && !replaying && !(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={family}
+    {kind === 'flash' && transition > 0 && <AbsoluteFill style={{background: 'white', opacity: transition * .29}}/>}
+    {showOverlays && !replaying && !(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={captionFamily} brand={brand}
       preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>}
     {visible && <div ref={card} style={{
@@ -194,8 +172,6 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
       backgroundColor: 'white', color: 'black', fontSize: (game ? 48 : 74) * overlayScale, lineHeight: 1.12,
       overflowWrap: 'anywhere', visibility: hookY === undefined ? 'hidden' : 'visible', opacity: fade,
     }}>{hook}</div>}
-    <div style={{position: 'absolute', bottom: 0, left: 0, height: 8, background: 'linear-gradient(90deg, #ffce32, #ff825d, #ff68a7)',
-      opacity: 0.85, width: `${100 * (frame + 1) / durationInFrames}%`}}/>
   </AbsoluteFill>;
 }
 
@@ -205,27 +181,37 @@ export function Clip(props: ClipProps) {
   const frame = useCurrentFrame();
   const chunks = useMemo(() => chunkWords(words, props.cutFrames ?? [], fps), [words, props.cutFrames, fps]);
   const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
-  // Each pipeline segment begins a new layout or tracked subject, even for single-to-single cuts.
+  const speech = useMemo(() => props.speech ?? words.map((w): [number, number] => [w.start, w.end]), [props.speech, words]);
   const transitions = useMemo(() => [...new Set((segments ?? []).slice(1)
     .map(s => Math.ceil(s.start * fps - 1e-7)))], [segments, fps]);
-  const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec, transitions,
-    words.filter(w => w.marked ?? keywords.has(normalize(w.text))), chunks, props.hypeFrames, props.replayFrames),
-  [fps, durationInFrames, props.hook, props.payoffSec, transitions, words, keywords, chunks, props.hypeFrames, props.replayFrames]);
-  const visual = <Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions}/>;
+  const marked = useMemo(() => words.filter(w => w.marked ?? keywords.has(normalize(w.text))), [words, keywords]);
+  const events = useMemo(() => scheduleEffects(props, fps, marked, transitions), [props, fps, marked, transitions]);
+  const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec,
+    events.filter(e => e.kind === 'flash' || e.kind === 'whip').map(e => e.frame),
+    marked, chunks, props.hypeFrames, props.replayFrames),
+  [fps, durationInFrames, props.hook, props.payoffSec, events, marked, chunks, props.hypeFrames, props.replayFrames]);
+  const visual = <Visuals {...props} chunks={chunks} keywords={keywords} events={events}/>;
   const loopStart = Math.max(0, durationInFrames - Math.round(.4 * fps));
   return <AbsoluteFill>
     {visual}
     {durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
       opacity: interpolate(frame, [loopStart, durationInFrames - 1], [0, 1], clamp),
-    }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} transitions={transitions} showOverlays={false}/></Freeze></AbsoluteFill>}
+    }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} events={events} showOverlays={false}/></Freeze></AbsoluteFill>}
     {props.videoSrc && <Audio src={staticFile(props.videoSrc)}/>}
     {cues.map(cue => <Sequence key={cue.frame} from={cue.frame} durationInFrames={fps}>
       <Audio src={staticFile(`sfx/${cue.name}.wav`)} volume={cue.volume}/>
     </Sequence>)}
-    {musicSrc && <Audio src={staticFile(musicSrc)} loop volume={() => {
-      const time = frame / fps;
-      const distance = words.reduce((gap, w) => Math.min(gap, Math.max(w.start - time, time - w.end, 0)), 1);
-      return interpolate(distance, [0, .3], [.12, .21], clamp);
-    }}/>}
+    {musicSrc && <Audio src={staticFile(musicSrc)} loop loopVolumeCurveBehavior="extend"
+      volume={f => musicGain(f, fps, durationInFrames, speech)}/>}
+    {props.brand?.logoSrc && <Img src={props.brand.logoSrc} style={{position: 'absolute', right: '3%', top: '3%',
+      width: '11%', height: '8%', objectPosition: 'right top', objectFit: 'contain', opacity: .7}}/>}
+    {props.brand?.handle && frame >= durationInFrames - fps * 1.5 && <div style={{
+      position: 'absolute', bottom: '8%', alignSelf: 'center', maxWidth: '90%', overflowWrap: 'anywhere',
+      background: '#15151bea', color: props.brand.primary, borderBottom: `4px solid ${props.brand.accent}`,
+      fontFamily: `"${props.brand.font}", ${family}`, fontSize: '2.8em', fontWeight: 900, padding: '.3em .8em', borderRadius: '.4em',
+    }}>{props.brand.handle}</div>}
+    <div style={{position: 'absolute', bottom: 0, left: 0, height: 4, opacity: .65,
+      background: props.brand?.accent ?? 'linear-gradient(90deg, #ffce32, #ff825d, #ff68a7)',
+      width: `${100 * (frame + 1) / durationInFrames}%`}}/>
   </AbsoluteFill>;
 }

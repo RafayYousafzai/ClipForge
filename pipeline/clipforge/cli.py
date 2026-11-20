@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from . import facecam, hype, media, moments, preferences, reframe, signals, transcribe, voice
+from . import brands, facecam, hype, media, moments, music, preferences, reframe, signals, transcribe, voice
 from .captions import assess_words, localize, reliable_captions
 from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
 from .moments import VIBES
@@ -22,6 +22,7 @@ from .select_clips import build_moment_map, prepare_clips, review_clips, select_
 
 ROOT = Path(__file__).resolve().parents[2]
 RENDER_DIR = ROOT / "render"
+MUSIC_DIR = ROOT / "assets/music"
 WORK_DIR = ROOT / "work"
 OUT_DIR = ROOT / "output"
 
@@ -138,7 +139,10 @@ def main() -> None:
     ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
     ap.add_argument("--speaker-colors", action=argparse.BooleanOptionalAction, default=True,
                     help="tint the active caption by speaker in bold and neon styles")
-    ap.add_argument("--music", type=Path)
+    ap.add_argument("--music", default="auto", help="auto, off, hype, funny, emotional, chill, or a local audio file")
+    ap.add_argument("--effects", choices=("calm", "balanced", "hype"), default="balanced")
+    ap.add_argument("--brand", default="default", help="brand template ID, default, or none")
+    ap.add_argument("--brand-json", help=argparse.SUPPRESS)
     ap.add_argument("--instructions", default="")
     ap.add_argument("--model", help="selection model (default: opus for analysis, sonnet for --more)")
     ap.add_argument("--editor-model", default="sonnet", help="Claude model alias for polishing moments")
@@ -168,7 +172,7 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
     if args.num_clips != "auto" and not re.fullmatch(r"[1-9][0-9]*", args.num_clips):
         raise ValueError("-n must be auto or a positive integer")
     count = None if args.num_clips == "auto" else int(args.num_clips)
-    if args.music and not args.music.is_file():
+    if args.music not in ("auto", "off", *music.MOODS) and not Path(args.music).is_file():
         raise ValueError(f"Music file does not exist: {args.music}")
     if not 0 < args.min <= args.max:
         raise ValueError("Require 0 < --min <= --max")
@@ -580,6 +584,8 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
     if additions:
         selection["tuned"] = profile.picks >= 10
         selection["new_from"] = len(shown) + 1
+        for clip in additions:
+            clip["vibe"] = vibes[0] if len(vibes) == 1 else suggested.get("vibe", "auto")
         moments.append_clips(selection, additions)
         selection["meta"]["suggested"] = {**suggested, "count": min(suggested["count"], len(additions))}
     return len(additions)
@@ -685,17 +691,17 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
     remotion = str(RENDER_DIR / "node_modules/.bin/remotion")
     with tempfile.TemporaryDirectory(dir=public_job) as run, tempfile.TemporaryDirectory(dir=work) as scratch:
         run_dir = Path(run)
+        template = (json.loads(args.brand_json) if args.brand_json else
+                    brands.resolve(WORK_DIR, args.brand)["brandProps"])
+        brand = brands.render_props(WORK_DIR, brands.Brand.model_validate(template)) if template else None
+        tracks: dict[Path, str] = {}
         entry = bundle_run(remotion, Path(scratch), run_dir) if len(indices) > 1 else "src/index.ts"
-        music_src = None
-        if args.music:
-            music_name = "music" + args.music.suffix
-            shutil.copyfile(args.music, run_dir / music_name)
-            music_src = f"jobs/{job}/{run_dir.name}/{music_name}"
 
         if args.captions == "english":
             from .captions import english_text
             english_text([clips[r - 1] for r in indices], work)
         assessed = assess_words(words)
+        speech = music.speech_intervals(assessed)
         for i, rank in enumerate(indices, 1):
             c = clips[rank - 1]
             name = f"{rank:02d}-{slug(c['title'])}"
@@ -724,10 +730,10 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             spans, original = edit_words(assessed, c["start"], c["end"], silence,
                                          english=content == "talk" and language == "en" and not mixed,
                                          teaser=c.get("teaser"))
-            peaks = c.get("hypePeaks", []) if content == "gaming" else []
+            peaks = c.get("hypePeaks", [])
             strongest = max(peaks, key=lambda p: p["score"], default=None)
             slow_index = None
-            if args.replays and strongest and strongest["score"] >= .9:
+            if content == "gaming" and args.replays and strongest and strongest["score"] >= .9:
                 spans, original, slow_index = insert_replay(spans, original, strongest["time"], bool(c.get("teaser")))
             media.cut_edits(src, spans, cut_path, slow_index)
             cut_info = media.probe(cut_path)
@@ -748,7 +754,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                     replay_frames = [total_frames, total_frames + frames]
                 if stretch == 1 and (span_index or not c.get("teaser")):
                     hype_frames.extend(total_frames + int(p["time"] * FPS - lo) for p in peaks
-                                       if lo <= p["time"] * FPS < hi)
+                                       if p["score"] >= .8 and lo <= p["time"] * FPS < hi)
                 # The teaser is replayed in the story after its opening preview.
                 if span_index and stretch == 1 and c.get("teaser"):
                     payoff = c["teaser"]["start"] * FPS
@@ -787,6 +793,16 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                         cut_path, work / f"hook-faces-{edit_id}-{opening}.json", min(total_frames, round(2.5 * FPS)), opening)
                 except Exception as exc:
                     log(f"  Hook face detection unavailable ({exc}). Using tracked face positions.")
+            try:
+                onsets = music.onset_frames(cut_path, FPS)
+            except (OSError, subprocess.SubprocessError) as exc:
+                log(f"  Audio onset detection unavailable ({exc}).")
+                onsets = []
+            track = music.select_track(MUSIC_DIR, args.music, args.vibe, c, rank)
+            if track and track not in tracks:
+                filename = f"bed-{len(tracks)}{track.suffix.lower()}"
+                shutil.copyfile(track, run_dir / filename)
+                tracks[track] = f"jobs/{job}/{run_dir.name}/{filename}"
             props = {
                 "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
                 "srcWidth": cut_info["width"],
@@ -796,7 +812,13 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 **({"replayFrames": replay_frames} if replay_frames else {}),
                 "hypeFrames": sorted(hype_frames),
                 "style": args.style,
-                "musicSrc": music_src,
+                "musicSrc": tracks[track] if track else None,
+                "speech": music.edited_speech(speech, spans, slow_index),
+                "onsetFrames": onsets,
+                "emphasisFrames": [round(w["start"] * FPS) for w in original if token(w["text"]) in emphasis],
+                "reactionFrames": [round(t * FPS) for t in reaction_times],
+                "effects": args.effects,
+                **({"brand": brand} if brand else {}),
                 **framing,
                 **({"payoffSec": payoff_sec} if payoff_sec is not None else {}),
                 "words": clip_words,
@@ -823,6 +845,8 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 movie.replace(out)
             log(f"  ✓ {out} (rendered in {time.monotonic() - render_start:.1f}s)")
             result = {key: c[key] for key in ("title", "hook", "score", "reason")}
+            result["editing"] = {"effects": args.effects, "music": args.music if args.music in ("auto", "off", *music.MOODS) else "custom",
+                                 "brand": brand["name"] if brand else "ClipForge"}
             clip_step("render", 1, "Finished clip", clip_pct=100, result={**result, "filename": out.name})
     log(f"done → {out_dir}")
     progress.emit("done", 100, f"Finished {len(indices)} clips")

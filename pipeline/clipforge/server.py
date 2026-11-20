@@ -1,6 +1,7 @@
 """Local web app and its persistent, single-worker CLI queue."""
 import asyncio
 import fcntl
+import hashlib
 import json
 import logging
 import mimetypes
@@ -27,7 +28,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, Json, StrictInt
 
-from . import preferences
+from . import brands, preferences
+from .music import Effects, Music
+from .moments import save_json
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path, write_poster
 from .moments import VIBES
@@ -50,6 +53,9 @@ class UploadRequest(BaseModel):
     style: Literal["bold", "clean", "neon"] = "bold"
     captions: Literal["roman", "native", "english"] = "roman"
     instructions: str = ""
+    effects: Effects = "balanced"
+    music: Music = "auto"
+    brand: str = "default"
 
 
 def video_name(name: str) -> str:
@@ -57,12 +63,25 @@ def video_name(name: str) -> str:
     return "video" if leaf in ("", ".", "..") else leaf
 
 
-class RenderRequest(BaseModel):
-    clips: list[StrictInt]
-    shown: list[StrictInt] | None = None
+class RenderOptions(BaseModel):
     format: Literal["vertical", "landscape", "square"] | None = None
     style: Literal["bold", "clean", "neon"] | None = None
     captions: Literal["auto", "roman", "english", "native"] | None = None
+    effects: Effects | None = None
+    music: Music | None = None
+    brand: str | None = None
+
+
+class RenderRequest(RenderOptions):
+    clips: list[StrictInt]
+    shown: list[StrictInt] | None = None
+
+
+def brand_choice(work: Path, choice: str) -> dict:
+    try:
+        return brands.resolve(work, choice)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def variant_name(options: dict, render: dict) -> str:
@@ -70,12 +89,20 @@ def variant_name(options: dict, render: dict) -> str:
     keys = ("format", "style", "captions")
     base = (options.get("format", "vertical"), options.get("style"), options.get("captions"))
     want = tuple(render.get(k) or b for k, b in zip(keys, base))
-    return "" if want == base else "-".join(str(v) for v in want)
+    merged = options | render
+    defaults = {"effects": "balanced", "music": "off", "brandProps": None}
+    changed = any(options.get(k, default) != merged.get(k, default) for k, default in defaults.items())
+    if not changed:
+        return "" if want == base else "-".join(str(v) for v in want)
+    brand = merged.get("brandProps")
+    stamp = hashlib.sha256(json.dumps(brand, sort_keys=True).encode()).hexdigest()[:10] if brand else "none"
+    return "-".join((*want, merged.get("effects", "balanced"), merged.get("music", "off"), stamp))
 
 
 class MoreRequest(BaseModel):
     vibes: list[str]
     instructions: str = ""
+    output: RenderOptions | None = None
 
 
 def source_path(root: Path, job: dict) -> Path:
@@ -379,7 +406,9 @@ class JobQueue:
             job = self.get(job_id)
             if job["status"] not in ("awaiting_choice", "done"):
                 raise HTTPException(409, "Wait for this job to finish before rendering.")
-            render = {k: v for k, v in (render or {}).items() if v}
+            render = job.get("pending_render_options", {}) | {k: v for k, v in (render or {}).items() if v}
+            if "brand" in render:
+                render.update(brand_choice(self.root / "work", render["brand"]))
             if render.get("captions") == "auto":
                 render["captions"] = "roman"  # roman = native language's Latin script; English stays English
             available = {c["index"] for c in job["candidates"]}
@@ -394,6 +423,7 @@ class JobQueue:
             preferences.record(self.root / "work/preferences.json", job_id, candidates, indices,
                                moment_map=snapshot.with_name("moment_map.json"),
                                reactions=selection.get("meta", {}).get("reactions", []))
+            job.pop("pending_render_options", None)
             job["render_options"] = render
             self.queue_render(job, indices)
             self.save()
@@ -408,8 +438,13 @@ class JobQueue:
                 raise HTTPException(422, "Unknown vibe.")
             if request is None and not job.get("reserve_count", 0):
                 raise HTTPException(409, "The reserve is empty.")
+            if request and request.output:
+                pending = request.output.model_dump(exclude_none=True)
+                if "brand" in pending:
+                    brand_choice(self.root / "work", pending["brand"])
+                job["pending_render_options"] = pending
             job["more"] = {"id": uuid.uuid4().hex, "previous": job["status"],
-                           "query": request.model_dump() if request else None}
+                           "query": request.model_dump(exclude={"output"}) if request else None}
             job.pop("selected", None)
             job.update(status="queued", error=None, queued_at=time.time())
             self.save()
@@ -458,6 +493,8 @@ class JobQueue:
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
                            "--content", options.get("content", "auto"), "--format", render_opts.get("format", "vertical"),
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
+                           "--effects", render_opts.get("effects", "balanced"), "--music", render_opts.get("music", "off"),
+                           "--brand-json", json.dumps(render_opts.get("brandProps")),
                            "--style", render_opts["style"], "--captions", render_opts["captions"],
                            "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
@@ -604,6 +641,7 @@ class JobQueue:
                         continue  # replaced or deleted render
                     clips[(variant, rank)] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
                         "index": rank, "url": f"/media/{job_id}/{quote(path)}", "variant": variant,
+                        "editing": result.get("editing"),
                         "format": variant.split("-")[0] if variant else job["options"].get("format", "vertical")}
             return {**self.summary(job), "progress": events, "suggested": suggested,
                     "candidates": job.get("candidates", []), "clips": list(clips.values())}
@@ -653,6 +691,8 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError("Another ClipForge server or its CLI job is still running.") from exc
+            if not (root / "work/brands.json").exists():
+                save_json(root / "work/brands.json", brands.catalog(root / "work"))
             queue = JobQueue(root, lock.fileno())
             queue.start()
             app.state.queue = queue
@@ -670,6 +710,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 queue.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.include_router(brands.routes(root / "work"))
 
     # Password gate for sharing via a public tunnel (enabled when CLIPFORGE_PASSWORD is set).
     password = os.environ.get("CLIPFORGE_PASSWORD", "")
@@ -723,6 +764,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 with (run / "chat.json").open("xb") as output:
                     shutil.copyfileobj(chat.file, output, length=1024 * 1024)
             options = data.model_dump(exclude={"name", "size"}) | {"chat": bool(chat)}
+            options.update(brand_choice(root / "work", data.brand))
             app.state.queue.enqueue(job_id, name, str(folder / name), options, data.size)
         except Exception:
             shutil.rmtree(folder)
@@ -755,6 +797,9 @@ def create_app(root: Path = ROOT) -> FastAPI:
                url: Annotated[str, Form()] = "", clips: Annotated[str, Form(pattern=r"^(auto|[1-9]|10)$")] = "auto",
                content: Annotated[Literal["auto", "talk", "gaming"], Form()] = "auto",
                format: Annotated[Literal["vertical", "landscape", "square"], Form()] = "vertical",
+               effects: Annotated[Effects, Form()] = "balanced",
+               music: Annotated[Music, Form()] = "auto",
+               brand: Annotated[str, Form()] = "default",
                chat: Annotated[UploadFile | None, File()] = None,
                vibe: Annotated[str, Form()] = "auto",
                length: Annotated[Literal["short", "medium", "long"], Form()] = "medium",
@@ -778,7 +823,8 @@ def create_app(root: Path = ROOT) -> FastAPI:
                 raise HTTPException(422, "Enter a full HTTP or HTTPS video link.")
         job_id = uuid.uuid4().hex
         options = {"content": content, "format": format, "chat": bool(chat), "clips": clips, "vibe": vibe, "length": length, "style": style,
-                   "captions": captions, "instructions": instructions}
+                   "captions": captions, "instructions": instructions, "effects": effects, "music": music,
+                   **brand_choice(root / "work", brand)}
         source = name = url
         upload = root / "input/uploads" / job_id
         run = root / "work/web-jobs" / job_id
@@ -813,6 +859,10 @@ def create_app(root: Path = ROOT) -> FastAPI:
     def subscribe(request: SubscribeRequest) -> dict:
         app.state.queue.subscribe(request)
         return {"subscribed": True}
+
+    @app.get("/brand")
+    def brand_page() -> FileResponse:
+        return FileResponse(root / "web/dist/index.html")
 
     @app.get("/job/{job_id}")
     def job_page(job_id: str) -> FileResponse:

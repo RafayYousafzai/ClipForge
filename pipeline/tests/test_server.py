@@ -279,6 +279,35 @@ class ServerTest(unittest.TestCase):
         render.finish()
         self.await_status(job, "done")
 
+    def test_editing_options_from_home_and_remake_reach_worker(self) -> None:
+        result = self.client.post("/api/brands", data={"template": json.dumps({
+            "name": "Studio", "default": True, "font": "Georgia", "handle": "@studio"})})
+        self.assertEqual(result.status_code, 200, result.text)
+        job = self.submit(clips="1", music="chill", effects="calm")
+        self.await_status(job, "running")
+        self.processes[0].progress.write_text(json.dumps(self.candidate_event(1)) + "\n")
+        self.processes[0].finish()
+        self.await_process_count(2)
+        first = self.processes[1]
+        self.assertEqual(first.command[first.command.index("--music") + 1], "chill")
+        self.assertEqual(first.command[first.command.index("--effects") + 1], "calm")
+        self.assertEqual(json.loads(first.command[first.command.index("--brand-json") + 1])["font"], "Georgia")
+        first.progress.write_text('{"stage":"done","pct":100}\n')
+        first.finish()
+        self.await_status(job, "done")
+        response = self.client.post(f"/api/jobs/{job}/render", json={
+            "clips": [1], "effects": "hype", "music": "off", "brand": "none"})
+        self.assertEqual(response.status_code, 202, response.text)
+        self.await_process_count(3)
+        remake = self.processes[2]
+        self.assertEqual(remake.output.parent, first.output)
+        self.assertEqual(remake.command[remake.command.index("--music") + 1], "off")
+        self.assertEqual(remake.command[remake.command.index("--effects") + 1], "hype")
+        self.assertEqual(remake.command[remake.command.index("--brand-json") + 1], "null")
+        remake.progress.write_text('{"stage":"done","pct":100}\n')
+        remake.finish()
+        self.await_status(job, "done")
+
     def test_more_from_done_and_free_page_from_picker(self) -> None:
         job = self.submit(clips="1")
         base = f"/api/jobs/{job}"

@@ -231,3 +231,9 @@ html { scroll-behavior: smooth; }
 .expiry-notice { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin: 1rem 0; padding: .85rem 1rem; border-left: 3px solid #f4cf58; background: #332d18; color: #ffe28a; }
 .expiry-notice a { color: inherit; white-space: nowrap; }
 .history .expired { color: var(--muted); }
+
+.brand-form { display: grid; gap: 1.2rem; max-width: 34rem; }
+.brand-field { display: grid; gap: .5rem; font-size: .94rem; font-weight: 650; }
+.brand-field select { color: inherit; padding: .65rem; border: 1px solid var(--line); border-radius: .65rem; background: #181818; font: inherit; }
+.chip input.swatch { position: static; opacity: 1; width: 2rem; height: 2rem; cursor: pointer; }
+.local a { padding: .5rem; color: white; }

@@ -24,10 +24,15 @@ function anchor(preferred: number, half: number, height: number, faces: Band[]) 
   return choices.reduce((best, y) => cost(y) < cost(best) ? y : best);
 }
 
+function readableInk(color: string) {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+  return .299 * r + .587 * g + .114 * b > 145 ? '#151515' : '#ffffff';
+}
+
 let measure: CanvasRenderingContext2D | null;
-export function Captions({chunk = [], emoji, faces, style, family, preferredY, scale, isMarked}: {
+export function Captions({chunk = [], emoji, faces, style, family, brand, preferredY, scale, isMarked}: {
   chunk?: Word[]; emoji?: Word; faces: Band[]; style: NonNullable<ClipProps['style']>;
-  family: string; preferredY: number; scale: number; isMarked: (word: Word) => boolean;
+  brand?: ClipProps['brand']; family: string; preferredY: number; scale: number; isMarked: (word: Word) => boolean;
 }) {
   const frame = useCurrentFrame();
   const {fps, height, width} = useVideoConfig();
@@ -63,14 +68,14 @@ export function Captions({chunk = [], emoji, faces, style, family, preferredY, s
         transform: `scaleX(${Math.min(1, available / rowWidth(row))})`}}>
         {row.map(i => {
           const word = chunk[i];
-          const box = style !== 'clean' && word.speaker
-            ? speakerBoxes[style][word.speaker - 1] ?? palette.box : palette.box;
+          const box = brand?.accent ?? (style !== 'clean' && word.speaker
+            ? speakerBoxes[style][word.speaker - 1] ?? palette.box : palette.box);
           const age = frame - Math.ceil(word.start * fps);
           const spoken = age >= 0 && frame < word.end * fps && hasCaptionText(word.text);
           const scale = isMarked(word) ? interpolate(age, [0, 2, 5, 8], [.88, 1.16, .98, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})
             : .76 + .24 * bounce(Math.max(0, age));
           return <span key={i} style={{visibility: age < 0 ? 'hidden' : 'visible', flexShrink: 0, whiteSpace: 'pre',
-            background: spoken ? box : undefined, color: spoken ? palette.ink : 'white',
+            background: spoken ? box : undefined, color: spoken ? (brand ? readableInk(box) : palette.ink) : brand?.primary ?? 'white',
             padding: '0 .09em', borderRadius: '.17em', WebkitTextStroke: spoken ? '0' : undefined,
             boxShadow: spoken ? `0 0 21px ${box}64` : undefined,
             textShadow: spoken ? '0 2px 1px #0002' : palette.shadow,

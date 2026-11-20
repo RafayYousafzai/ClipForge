@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { FormEvent } from 'react'
 import './App.css'
+import { BrandPage, BrandSelect } from './Brand'
 import { originalFile, prepareUpload, transfer } from './upload'
 import { Notifications } from './Notifications'
 import { Analysis, JobSummary, Picker, Results, Timeline, UploadProgress, uploadPercent } from './JobProgress'
@@ -45,6 +46,18 @@ const gamingVibes = [['auto', 'Auto'], ['action', 'Action'], ['funny', 'Funny �
 const lengths = [['short', 'Short 15–30s'], ['medium', 'Medium 30–45s'], ['long', 'Long 45–90s']] as const
 const languages = [['auto', 'Auto'], ['roman', 'Hinglish'], ['english', 'English'], ['native', 'Native']] as const
 const styles = [['bold', 'Bold'], ['clean', 'Clean'], ['neon', 'Neon']] as const
+const effectLevels = [['calm', 'Calm'], ['balanced', 'Balanced'], ['hype', 'Hype']] as const
+const musicModes = [['auto', 'Auto'], ['off', 'Off'], ['hype', 'Hype'], ['funny', 'Funny'], ['emotional', 'Emotional'], ['chill', 'Chill']] as const
+type Polish = { effects: string; music: string; brand: string }
+
+function EditingOptions({ value, change }: { value: Polish; change: (next: Polish) => void }) {
+  return <>
+    <Options label="Effects intensity" choices={effectLevels} initial="" value={value.effects} onChange={effects => change({ ...value, effects })} />
+    <Options label="Music" choices={musicModes} initial="" value={value.music} onChange={music => change({ ...value, music })} />
+    <BrandSelect value={value.brand} onChange={brand => change({ ...value, brand })} />
+  </>
+}
+
 const examples = ['only the funniest roasts', 'emotional moments for Instagram']
 function Options({ label, choices, initial, value, onChange, previews = false }: {
   label: string; choices: readonly Option[]; initial: string; value: string; onChange: (value: string) => void; previews?: boolean
@@ -71,6 +84,7 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
   const [file, setFile] = useState<File | null>(null)
   const [content, setContent] = useState('auto')
   const [format, setFormat] = useState('vertical')
+  const [polish, setPolish] = useState({ effects: 'balanced', music: 'auto', brand: 'default' })
   const [chat, setChat] = useState<File | null>(null)
   const [url, setUrl] = useState('')
   const [instructions, setInstructions] = useState('')
@@ -97,7 +111,7 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
     e.preventDefault()
     if (busy) return
     if (!file && !url.trim()) { setError('Paste a video link or choose a file to get started.'); return }
-    const options = { content, format, clips: count, vibe, length, style, instructions,
+    const options = { ...polish, content, format, clips: count, vibe, length, style, instructions,
       captions: language === 'auto' ? 'roman' : language }
     enableSound()
     setBusy(true)
@@ -144,6 +158,7 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
       <Options label="Target length" choices={lengths} initial="medium" value={length} onChange={setLength} />
       <Options label="Caption style" choices={styles} initial="bold" value={style} onChange={setStyle} previews />
       <Options label="Captions language" choices={languages} initial="auto" value={language} onChange={setLanguage} />
+      <EditingOptions value={polish} change={setPolish} />
       <details><summary>Advanced</summary>
         <label className="instruction-label" htmlFor="chat">Chat replay file <span>(optional)</span></label>
         <input id="chat" type="file" accept=".json,.jsonl,.ndjson" onChange={e => setChat(e.target.files?.[0] ?? null)} />
@@ -154,9 +169,9 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
   </form>
 }
 
-type MoreQuery = { vibes: string[]; instructions: string }
+type MoreQuery = { vibes: string[]; instructions: string; output?: Output }
 
-type Output = { format: string; style: string; captions: string }
+type Output = Polish & { format: string; style: string; captions: string }
 
 function MakeMore({ job, busy, output, setOutput, search, remake }: {
   job: Detail; busy: boolean; output: Output; setOutput: (o: Output) => void
@@ -175,6 +190,7 @@ function MakeMore({ job, busy, output, setOutput, search, remake }: {
       <Options label="Format" choices={formats} initial="" value={output.format} onChange={format => setOutput({ ...output, format })} />
       <Options label="Captions language" choices={languages} initial="" value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
       <Options label="Caption style" choices={styles} initial="" value={output.style} onChange={style => setOutput({ ...output, style })} previews />
+      <EditingOptions value={output} change={polish => setOutput({ ...output, ...polish })} />
       <Options label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
     </div>
     <label className="field-label" htmlFor="make-instructions">Tell the AI what you want <span>(optional)</span></label>
@@ -249,8 +265,11 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
     previous.current = job.status
     return () => { document.title = title }
   }, [job.status, live, pct])
-  const [output, setOutput] = useState(() => ({
-    format: job.options?.format ?? 'vertical', style: job.options?.style ?? 'bold', captions: job.options?.captions ?? 'auto' }))
+  const [output, setOutput] = useState(() => {
+    const options = { ...job.options, ...job.render_options, ...job.pending_render_options }
+    return { effects: options.effects ?? 'balanced', music: options.music ?? 'off', brand: options.brand ?? 'none',
+      format: options.format ?? 'vertical', style: options.style ?? 'bold', captions: options.captions ?? 'auto' }
+  })
   const [remaking, setRemaking] = useState(false)
   async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[]; shown: number[] }) {
     if (action === 'render') { data = { ...data, ...output } as { clips: number[]; shown: number[] }; setRemaking(false) }
@@ -331,7 +350,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}
         {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} notice={notice} />}
         {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
-          search={query => advance('more', query)} remake={() => setRemaking(true)} />}
+          search={query => advance('more', { ...query, output })} remake={() => setRemaking(true)} />}
       </section>
     </div>}
   </section>
@@ -340,6 +359,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
 function selectedId() { return location.pathname.match(/^\/job\/([a-zA-Z0-9-]+)\/?$/)?.[1] ?? location.hash.match(/^#job\/([a-zA-Z0-9-]+)$/)?.[1] ?? '' }
 
 export default function App() {
+  const brandPage = location.pathname.replace(/\/$/, '') === '/brand'
   const [id, setId] = useState(selectedId)
   const displayed = useRef<{ id: string; stage: string } | null>(null)
   const sessionJobs = useRef(new Set<string>())
@@ -378,6 +398,7 @@ export default function App() {
     }
   }, [])
   useEffect(() => {
+    if (brandPage) return
     const controller = new AbortController()
     let timer: number
     async function poll() {
@@ -410,15 +431,15 @@ export default function App() {
     }
     void poll()
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [id, revision])
+  }, [id, revision, brandPage])
 
   return <><header className="topbar"><div className={id ? 'top-inner job-width' : 'top-inner'}>
     <a className="brand" href="/" aria-label="ClipForge home"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ClipForge</a>
-    <span className="local"><i /> Local workspace</span>
+    <nav className="local"><a href="/brand" aria-current={brandPage ? 'page' : undefined}>Brand</a><i /> Local workspace</nav>
   </div></header>
     <main className={id ? 'workspace job-workspace' : 'workspace'}><div className="editor">
       {error && <p role="alert" className="notice">{error} <button onClick={refresh}>Retry</button>{id && <button onClick={() => navigate('')}>New job</button>}</p>}
-      {!id ? <Studio onCreated={(created, file) => {
+      {brandPage ? <BrandPage /> : !id ? <Studio onCreated={(created, file) => {
         sessionJobs.current.add(created)
         try { localStorage.setItem('clipforge:job:' + created, '1') }
         catch { /* The direct link still works with storage disabled. */ }
@@ -427,7 +448,7 @@ export default function App() {
       }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} transferring={transfers[id] === 'sending'}
           uploadError={transfers[id] === 'sending' ? undefined : transfers[id]} resume={file => void sendFile(id, file)} newJob={() => navigate('')} />
         : <p aria-live="polite">{error ? 'Job unavailable.' : 'Loading job…'}</p>}
-    </div>{!id && <aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
+    </div>{!id && !brandPage && <aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :

@@ -3,7 +3,8 @@ import {test} from 'node:test';
 import {gamingView} from '../src/Gaming';
 import {soundCues} from '../src/sound';
 import {activeCaption, chunkWords} from '../src/timeline';
-import type {Box} from '../src/types';
+import {musicGain, scheduleEffects} from '../src/effects';
+import type {Box, ClipProps} from '../src/types';
 
 test('source centre projects to panel centre with a webcam on either side', () => {
   for (const x of [.03, .72]) {
@@ -42,4 +43,36 @@ test('only readable, started words appear and captions clear during silence', ()
 test('replay sounds take priority over nearby impact and transition cues', () => {
   const cues = soundCues(30, 300, '', undefined, [105, 165], [], [], [90], [105, 165]);
   assert.deepEqual(cues.map(({frame, name}) => [frame, name]), [[105, 'rewind'], [165, 'bass-hit']]);
+});
+
+test('music fades on the clip clock and ducks through speech, overlap and short gaps', () => {
+  const speech: [number, number][] = [[2, 3.5], [3, 4], [4.1, 5], [9, 10]];
+  const gain = (f: number) => musicGain(f, 30, 360, speech);
+  assert.equal(gain(0), 0);
+  assert.equal(gain(359), 0);
+  assert.equal(gain(6), .12);
+  assert.equal(gain(30), .24);
+  assert.ok(gain(58) < .24 && gain(58) > .12);
+  assert.equal(gain(60), .12);
+  assert.equal(gain(110), .12);
+  assert.ok(gain(121) < .14);
+  assert.ok(gain(154) > .12 && gain(154) < .24);
+  assert.equal(gain(240), .24);
+  assert.equal(gain(280), .12);
+  assert.ok(gain(350) < .24);
+  assert.equal(musicGain(30, 30, 300, []), .24);
+});
+
+test('one major visual per 1.5s across replay, shake, transition, sticker and emphasis', () => {
+  const word = {text: 'go', start: 2, end: 2.5, emoji: '🔥'};
+  const base: ClipProps = {videoSrc: '', srcWidth: 100, srcHeight: 100, durationSec: 12,
+    words: [word], hook: '', emphasis: [], hypeFrames: [20, 68], reactionFrames: [120], replayFrames: [18, 55]};
+  for (const effects of ['calm', 'balanced', 'hype'] as const) {
+    const events = scheduleEffects({...base, effects}, 30, [word], [30, 112, 155, 201]);
+    assert.equal(events[0].kind, 'replay');
+    assert.ok(events.slice(1).every((e, i) => e.frame - events[i].frame >= 45));
+  }
+  const events = scheduleEffects({...base, hypeFrames: [], replayFrames: undefined}, 30,
+    [{...word, start: 8}], [170]);
+  assert.deepEqual(events.map(e => e.kind), ['sticker', 'reaction', 'whip', 'punch']);
 });

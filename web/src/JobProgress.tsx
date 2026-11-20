@@ -8,6 +8,8 @@ type Moment = { index: number; title: string; hook: string; score: number; reaso
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
   duration?: number; language?: string; mixed?: boolean; laugh_count?: number | null; content?: string; snippet?: string; result?: unknown }
+type Editing = { effects: string; music: string; brand: string }
+type RenderOptions = Partial<Editing & { format: string; style: string; captions: string }>
 export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
@@ -18,8 +20,10 @@ export type Detail = Job & {
   new_from?: number | null
   selected?: number[]
   queued_at?: number
-  clips: (Moment & { url: string; variant?: string; format?: string })[]
-  options?: { format?: string; style?: string; captions?: string }
+  clips: (Moment & { url: string; variant?: string; format?: string; editing?: Editing })[]
+  options?: RenderOptions
+  render_options?: RenderOptions
+  pending_render_options?: RenderOptions
 }
 
 const stages = ['Download', 'Listen', 'Find', 'Pick', 'Edit', 'Render']
@@ -296,7 +300,8 @@ export function Results({ job, notice }: { job: Detail; notice: string }) {
   const groups = [...new Set(clips.map(c => c.variant ?? ''))]
   const label = (variant: string) => {
     const [format, style, captions] = variant ? variant.split('-') : [job.options?.format ?? 'vertical', job.options?.style ?? 'bold', job.options?.captions ?? 'roman']
-    return [ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions].filter(Boolean).join(' · ')
+    const editing = clips.find(c => (c.variant ?? '') === variant)?.editing
+    return [ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions, editing?.brand, editing?.effects, editing && `Music ${editing.music}`].filter(Boolean).join(' · ')
   }
   const current = clips.findIndex(c => c.url === preview)
   const rendering = job.status === 'rendering'

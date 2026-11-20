@@ -23,7 +23,7 @@ function StackVideo({panels, src, width, height}: {panels: Panel[]; src: string;
 }
 
 export function gamingView(shot: Segment, src: string, sw: number, sh: number,
-  width: number, height: number, focus: number, impactAge: number, openingFaces: Box[]) {
+  width: number, height: number, focus: number, impactAge: number, openingFaces: Box[], power = 1) {
   const faces: Band[] = [];
   const layers: React.ReactNode[] = [];
   const cam = shot.facecam;
@@ -36,7 +36,7 @@ export function gamingView(shot: Segment, src: string, sw: number, sh: number,
   function draw(key: string, viewport: Box, region: Box, cx: number, cy: number, rounded = false) {
     const [left, top, w, h] = viewport;
     const [rx, ry, rw, rh] = region;
-    const impact = key === 'game' ? Math.max(0, 1 - impactAge / 12) : 0;
+    const impact = key === 'game' ? Math.max(0, 1 - impactAge / 12) * power : 0;
     const shake = impact ? Math.cos(impactAge * 2.3) * impact * w * .007 : 0;
     const scale = (1 + .11 * impact) * Math.max(w / (rw * sw), h / (rh * sh));
     const vw = sw * scale, vh = sh * scale;
