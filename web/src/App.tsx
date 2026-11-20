@@ -59,10 +59,10 @@ function EditingOptions({ value, change }: { value: Polish; change: (next: Polis
 }
 
 const examples = ['only the funniest roasts', 'emotional moments for Instagram']
-function Options({ label, choices, initial, value, onChange, previews = false }: {
-  label: string; choices: readonly Option[]; initial: string; value: string; onChange: (value: string) => void; previews?: boolean
+function Options({ label, choices, initial, value, onChange, previews = false, wide = false }: {
+  label: string; choices: readonly Option[]; initial: string; value: string; onChange: (value: string) => void; previews?: boolean; wide?: boolean
 }) {
-  return <fieldset><legend>{label}</legend><div className="chips">
+  return <fieldset className={wide ? 'wide' : undefined}><legend>{label}</legend><div className="chips">
     {choices.map(([key, title]) => <label className={`chip ${value === key ? 'chosen' : ''} ${previews ? 'preview-chip' : ''}`} key={key}>
       <input type="radio" name={label} value={key} checked={value === key} onChange={() => onChange(key)} />
       {previews && <span className={`sample ${key}`} aria-hidden="true">Make it <b>count.</b></span>}
@@ -104,15 +104,15 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
   }
   if (!videos.length) return null
   return <section className="library" id="your-videos">
-    <div className="library-head"><h2>Your videos</h2>
-      {free !== null && <span className={free < 10e9 ? 'disk low' : 'disk'}>{gb(free)} free{free < 10e9 && ' — delete videos you no longer need'}</span>}</div>
-    <p className="muted">Reuse a video without uploading again. Clips are deleted after 1 hour; videos stay until you delete them.</p>
+    <div className="panel-head"><h2>Your videos</h2><span className="counter">{videos.length}</span></div>
+    <p className="panel-note">Reuse without uploading again. Clips delete after 1 hour; videos stay.
+      {free !== null && <span className={free < 10e9 ? 'disk low' : 'disk'}> {gb(free)} free{free < 10e9 && ' — delete old videos'}</span>}</p>
     <div className="library-list">{videos.map(v => <article key={v.key} className={`video-row ${selected === v.key ? 'chosen' : ''}`}>
       <div className="video-meta"><strong title={v.name}>{displayTitle(v.name)}</strong>
         <span>{clock(v.duration)} · {gb(v.size)} · {new Date(v.added * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{v.jobs ? ` · ${v.jobs} ${v.jobs === 1 ? 'job' : 'jobs'}` : ''}</span></div>
       <div className="video-actions">
-        {v.last_job && <a className="compact-button" href={`/job/${v.last_job.id}`}>Open last job</a>}
-        <button type="button" className="primary small" onClick={() => { onSelect(v); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>{selected === v.key ? 'Selected ✓' : 'Use this video'}</button>
+        <button type="button" className="primary small" onClick={() => { onSelect(selected === v.key ? null : v); window.scrollTo({ top: 0, behavior: 'smooth' }) }}>{selected === v.key ? 'Selected ✓' : 'Use'}</button>
+        {v.last_job && <a className="compact-button" href={`/job/${v.last_job.id}`}>Last job</a>}
         {confirm === v.key ? <><button type="button" className="compact-button danger" onClick={() => remove(v.key)}>Yes, delete</button>
           <button type="button" className="compact-button" onClick={() => setConfirm('')}>Keep</button></>
           : <button type="button" className="compact-button" onClick={() => setConfirm(v.key)}>Delete</button>}
@@ -120,9 +120,9 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
   </section>
 }
 
-function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void }) {
+function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?: File) => void; video: Video | null; setVideo: (v: Video | null) => void }) {
   const [file, setFile] = useState<File | null>(null)
-  const [video, setVideo] = useState<Video | null>(null)
+  useEffect(() => { if (video) { setFile(null); setUrl('') } }, [video])
   const [content, setContent] = useState('auto')
   const [format, setFormat] = useState('vertical')
   const [polish, setPolish] = useState({ effects: 'balanced', music: 'auto', brand: 'default' })
@@ -198,19 +198,18 @@ function Studio({ onCreated }: { onCreated: (id: string, file?: File) => void })
       }} />
       <Options label="Format" choices={formats} initial="" value={format} onChange={setFormat} />
       <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
-      <Options label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
       <Options label="Target length" choices={lengths} initial="medium" value={length} onChange={setLength} />
+      <Options wide label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
       <Options label="Caption style" choices={styles} initial="bold" value={style} onChange={setStyle} previews />
       <Options label="Captions language" choices={languages} initial="auto" value={language} onChange={setLanguage} />
       <EditingOptions value={polish} change={setPolish} />
-      <details><summary>Advanced</summary>
+      <details className="wide"><summary>Advanced</summary>
         <label className="instruction-label" htmlFor="chat">Chat replay file <span>(optional)</span></label>
         <input id="chat" type="file" accept=".json,.jsonl,.ndjson" onChange={e => setChat(e.target.files?.[0] ?? null)} />
       </details>
     </div>
     {error && <p role="alert" className="notice">{error}</p>}
     <button className="primary" disabled={busy}>{busy ? 'Submitting video…' : 'Make clips →'}</button>
-    <Library selected={video?.key ?? ''} onSelect={v => { setVideo(v); if (v) { setFile(null); setUrl('') } }} />
   </form>
 }
 
@@ -226,17 +225,17 @@ function MakeMore({ job, busy, output, setOutput, search, remake }: {
   const [vibe, setVibe] = useState('')
   const [instructions, setInstructions] = useState('')
   const made = new Set(job.clips.map(c => c.index)).size
-  const vibeChoices: Option[] = [['', 'Same clips'], ...(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto')]
-  const fresh = vibe !== '' || instructions.trim() !== ''
+  const vibeChoices: Option[] = [['', made ? 'Same clips' : 'Best moments'], ...(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto')]
+  const fresh = vibe !== '' || instructions.trim() !== '' || made === 0
   return <section className="make-more" id="make-more">
     <h2>Make more clips from this video</h2>
     <p className="muted">Uses the same transcript — no re-upload, much faster.</p>
-    <div className="make-more-options">
+    <div className="settings">
       <Options label="Format" choices={formats} initial="" value={output.format} onChange={format => setOutput({ ...output, format })} />
       <Options label="Captions language" choices={languages} initial="" value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
       <Options label="Caption style" choices={styles} initial="" value={output.style} onChange={style => setOutput({ ...output, style })} previews />
       <EditingOptions value={output} change={polish => setOutput({ ...output, ...polish })} />
-      <Options label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
+      <Options wide label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
     </div>
     <label className="field-label" htmlFor="make-instructions">Tell the AI what you want <span>(optional)</span></label>
     <input id="make-instructions" className="instructions" value={instructions} disabled={busy}
@@ -344,15 +343,15 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   const reveal = (job.reserve_count ?? 0) > 0 && <button className="compact-button" disabled={pending} onClick={() => advance('show-more')}>Show more (free)</button>
   return <section className="job-view">
     <header className="job-header">
-      <button className="text-button" onClick={newJob}>← New job</button>
+      <button className="compact-button" onClick={newJob}>← New job</button>
       <div className="job-heading"><h1>{statusLabel[job.status]}<em>.</em></h1>
         <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p></div>
       {done && job.notice && <p className="notice" role="status">{job.notice}</p>}
-      {done && <div className="expiry-notice">{notice}
-        <a className="compact-button" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>
+      {done && job.clips.length > 0 && <div className="expiry-notice">{notice}
+        <a className="primary small" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>
       </div>}
       <div className="summary-row">{done && <JobSummary job={job} />}
-        <div className="job-actions"><CopyLink id={job.id} />{confirm ? <div className="confirm">
+        <div className="job-actions">{done && !remaking && <a className="primary small" href="#make-more">+ Make more clips</a>}<CopyLink id={job.id} />{confirm ? <div className="confirm">
           <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
           <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
           <button onClick={() => setConfirm(null)}>Keep job</button></div> :
@@ -393,8 +392,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={(clips, shown) => advance('render', { clips, shown })}>
           <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
-        {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}
-        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} notice={notice} refresh={refresh} />}
+        {(stage === 'clips' || stage === 'stopped') && !remaking && (job.clips.length > 0 || !done) && <Results job={job} notice={notice} refresh={refresh} />}
         {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
           search={query => advance('more', { ...query, output })} remake={() => setRemaking(true)} />}
       </section>
@@ -407,6 +405,7 @@ function selectedId() { return location.pathname.match(/^\/job\/([a-zA-Z0-9-]+)\
 export default function App() {
   const brandPage = location.pathname.replace(/\/$/, '') === '/brand'
   const [id, setId] = useState(selectedId)
+  const [video, setVideo] = useState<Video | null>(null)
   const displayed = useRef<{ id: string; stage: string } | null>(null)
   const sessionJobs = useRef(new Set<string>())
   const [jobs, setJobs] = useState<Job[]>([])
@@ -485,7 +484,7 @@ export default function App() {
   </div></header>
     <main className={id ? 'workspace job-workspace' : 'workspace'}><div className="editor">
       {error && <p role="alert" className="notice">{error} <button onClick={refresh}>Retry</button>{id && <button onClick={() => navigate('')}>New job</button>}</p>}
-      {brandPage ? <BrandPage /> : !id ? <Studio onCreated={(created, file) => {
+      {brandPage ? <BrandPage /> : !id ? <Studio video={video} setVideo={setVideo} onCreated={(created, file) => {
         sessionJobs.current.add(created)
         try { localStorage.setItem('clipforge:job:' + created, '1') }
         catch { /* The direct link still works with storage disabled. */ }
@@ -494,7 +493,7 @@ export default function App() {
       }} /> : job?.id === id ? <JobView key={id} job={job} refresh={refresh} transferring={transfers[id] === 'sending'}
           uploadError={transfers[id] === 'sending' ? undefined : transfers[id]} resume={file => void sendFile(id, file)} newJob={() => navigate('')} />
         : <p aria-live="polite">{error ? 'Job unavailable.' : 'Loading job…'}</p>}
-    </div>{!id && !brandPage && <aside className="history"><div className="history-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
+    </div>{!id && !brandPage && <aside className="sidebar"><section className="history panel"><div className="panel-head"><h2>History</h2><span className="counter">{jobs.length}</span></div>
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :
@@ -503,5 +502,5 @@ export default function App() {
         }}>
           <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}{j.status === 'uploading' && j.upload && ` ${uploadPercent(j.upload)}%`}</span>
         </a></li>)}</ul>}
-    </aside>}</main></>
+    </section><Library selected={video?.key ?? ''} onSelect={setVideo} /></aside>}</main></>
 }

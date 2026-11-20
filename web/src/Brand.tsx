@@ -10,7 +10,7 @@ function useBrands() {
   const [error, setError] = useState('')
   useEffect(() => {
     const controller = new AbortController()
-    fetch('/api/brands', { signal: controller.signal }).then(async response => {
+    fetch(window.location.origin + '/api/brands', { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error()
       setCatalog(await response.json())
     }).catch(() => { if (!controller.signal.aborted) setError('Could not load brand templates.') })
@@ -73,7 +73,7 @@ export function BrandPage() {
       const data = new FormData()
       data.set('template', JSON.stringify({ ...form, id: id || null, default: isDefault }))
       if (file) data.set('logo', await logoPng(file), 'logo.png')
-      const response = await fetch('/api/brands', { method: 'POST', body: data })
+      const response = await fetch(window.location.origin + '/api/brands', { method: 'POST', body: data })
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Check the brand fields and try again.')
       setCatalog(result)
