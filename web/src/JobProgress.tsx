@@ -26,6 +26,7 @@ export type Detail = Job & {
   options?: RenderOptions
   render_options?: RenderOptions
   pending_render_options?: RenderOptions
+  notice?: string
 }
 
 const stages = ['Download', 'Listen', 'Find', 'Pick', 'Edit', 'Render']

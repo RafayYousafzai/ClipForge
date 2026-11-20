@@ -283,9 +283,11 @@ class JobQueue:
 
     def expires_at(self, job: dict) -> float | None:
         status = job["status"]
-        if status not in ("done", "cancelled", "error", "awaiting_choice"):
-            return None
-        picking = status == "awaiting_choice"
+        if status not in ("done", "cancelled", "error"):
+            return None  # picks wait indefinitely; videos are kept
+        picking = False
+        if job.get("clips_expired_at") and (job.get("finished_at") or 0) <= job["clips_expired_at"]:
+            return None  # clips already deleted
         start = job.get("choice_at" if picking else "finished_at")
         if start is None:
             start = self.last_progress_time(job)
@@ -312,19 +314,17 @@ class JobQueue:
                 if deadline is None or deadline > now or job_id in self.incoming:
                     continue
                 try:
-                    others = [j for j in self.jobs.values() if j is not job and j["status"] != "expired"]
-                    cache = key(job)
-                    if cache and any(key(j) == cache for j in others):
-                        cache = None
-                    remove_job_files(self.root, job_id, cache)
-                    if job["source"].lower().startswith(("http://", "https://")) and all(
-                            j["source"] != job["source"] for j in others):
-                        source_path(self.root, job).unlink(missing_ok=True)
-                except (OSError, ValueError):
-                    logging.exception("Could not expire job %s", job_id)
+                    # Only the rendered clips expire; the uploaded video and its transcript stay
+                    # so "Make more clips" keeps working (videos are managed in "Your videos").
+                    for path in (self.root / "output" / job_id, self.root / "render/public/jobs" / job_id):
+                        if path.exists():
+                            shutil.rmtree(path)
+                except OSError:
+                    logging.exception("Could not expire clips of job %s", job_id)
                     continue
-                self.jobs[job_id] = {k: job[k] for k in ("id", "name", "created_at")} | {
-                    "status": "expired", "expired_at": now}
+                job["clips_expired_at"] = now
+                job["notice"] = ("Clips were deleted 1 hour after they were ready. The video is still here — "
+                                 "make new clips below.")
                 self.save()
 
     @staticmethod
@@ -664,7 +664,16 @@ class JobQueue:
                 elif not rendering and last.get("stage") == "pick":
                     job.update(status="awaiting_choice", choice_at=time.time(), candidates=last["candidates"], suggested=last["suggested"])
                     job.update(tuned=last.get("tuned", False), content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
+                    job.pop("notice", None)
                     if more and last.get("added") == 0:
+                        source = Path(job.get("source", ""))
+                        length = ""
+                        try:
+                            length = f" This video is only {round(float(subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(source)], capture_output=True, text=True, timeout=20).stdout))}s long and its best parts are already clips." if source.is_file() else ""
+                        except Exception:
+                            length = ""
+                        job["notice"] = ("No new moments found." + length +
+                                         " Try a different vibe, upload a longer video, or change Format/Language to re-make the clips you have.")
                         job["status"] = more["previous"]
                     if not more and options["clips"] != "auto":
                         top = job["candidates"][:int(options["clips"])]
@@ -777,13 +786,83 @@ class JobQueue:
                 job["status"] = "cancelled"
                 self.save()
                 return {"id": job_id, "status": "cancelled"}
-            for directory in (self.root / "input/uploads", self.root / "output", self.runs):
+            for directory in (self.root / "output", self.runs):
                 path = directory / job_id
                 if path.exists():
                     shutil.rmtree(path)
             del self.jobs[job_id]
             self.save()
             return {"id": job_id, "status": "removed"}
+
+
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
+_durations: dict[tuple[str, float], float | None] = {}
+
+
+def library_key(path: Path) -> str:
+    import hashlib
+    return hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:16]
+
+
+def video_duration(path: Path) -> float | None:
+    stat = path.stat()
+    cache = (str(path), stat.st_mtime)
+    if cache not in _durations:
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                  str(path)], capture_output=True, text=True, timeout=20).stdout.strip()
+            _durations[cache] = float(out) if out else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            _durations[cache] = None
+    return _durations[cache]
+
+
+def library_entries(root: Path, jobs: list[dict]) -> list[dict]:
+    """Every video we still have: uploads/downloads referenced by jobs + input/streams."""
+    entries: dict[str, dict] = {}
+    def add(path: Path, name: str, job: dict | None) -> None:
+        if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES or path.name.endswith(".part"):
+            return
+        key = library_key(path)
+        entry = entries.setdefault(key, {"key": key, "name": name, "path": path, "size": path.stat().st_size,
+                                         "added": path.stat().st_mtime, "jobs": 0, "last_job": None})
+        if job:
+            entry["jobs"] += 1
+            if not entry["last_job"] or job.get("created_at", "") > entry["last_job"]["created_at"]:
+                entry["last_job"] = {"id": job["id"], "created_at": job.get("created_at", "")}
+    for job in jobs:
+        if job.get("status") in ("uploading", "expired") or "source" not in job:
+            continue
+        try:
+            add(source_path(root, job), job.get("name") or "video", job)
+        except (OSError, ValueError):
+            continue
+    streams = root / "input/streams"
+    if streams.is_dir():
+        for path in streams.iterdir():
+            add(path, path.stem, None)
+    result = []
+    for e in sorted(entries.values(), key=lambda e: -e["added"]):
+        result.append({k: v for k, v in e.items() if k != "path"} | {"duration": video_duration(e["path"])})
+    return result
+
+
+def library_path(root: Path, jobs: list[dict], key: str) -> tuple[Path, str]:
+    for job in jobs:
+        if job.get("status") in ("uploading", "expired") or "source" not in job:
+            continue
+        try:
+            path = source_path(root, job)
+        except (OSError, ValueError):
+            continue
+        if path.is_file() and library_key(path) == key:
+            return path, job.get("name") or path.name
+    streams = root / "input/streams"
+    if streams.is_dir():
+        for path in streams.iterdir():
+            if path.is_file() and library_key(path) == key:
+                return path, path.name
+    raise HTTPException(404, "Video not found.")
 
 
 def create_app(root: Path = ROOT) -> FastAPI:
@@ -897,9 +976,37 @@ def create_app(root: Path = ROOT) -> FastAPI:
     async def upload_chunk(job_id: str, offset: int, request: Request) -> dict:
         return await app.state.queue.receive(job_id, offset, request)
 
+    @app.get("/api/library")
+    def library() -> dict:
+        queue = app.state.queue
+        with queue.changed:
+            jobs = list(queue.jobs.values())
+        free = shutil.disk_usage(root).free
+        return {"videos": library_entries(root, jobs), "free_bytes": free}
+
+    @app.delete("/api/library/{key}")
+    def delete_video(key: str) -> dict:
+        queue = app.state.queue
+        with queue.changed:
+            jobs = list(queue.jobs.values())
+            if any(j["status"] in ("queued", "running", "rendering", "uploading") and "source" in j
+                   and library_key(source_path(root, j)) == key for j in jobs if not j["source"].startswith("http")):
+                raise HTTPException(409, "This video is being processed. Try again when its job finishes.")
+        path, _ = library_path(root, jobs, key)
+        allowed = [(root / "input").resolve()]
+        if not any(str(path.resolve()).startswith(str(a) + os.sep) for a in allowed):
+            raise HTTPException(403, "This video can't be deleted from here.")
+        path.unlink(missing_ok=True)
+        if path.parent.parent.resolve() == (root / "input/uploads").resolve():
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        return {"deleted": key}
+
     @app.post("/api/jobs", status_code=202)
     def submit(file: Annotated[UploadFile | None, File()] = None,
-               url: Annotated[str, Form()] = "", clips: Annotated[str, Form(pattern=r"^(auto|[1-9]|10)$")] = "auto",
+               url: Annotated[str, Form()] = "", library: Annotated[str, Form()] = "", clips: Annotated[str, Form(pattern=r"^(auto|[1-9]|10)$")] = "auto",
                content: Annotated[Literal["auto", "talk", "gaming"], Form()] = "auto",
                format: Annotated[Literal["vertical", "landscape", "square"], Form()] = "vertical",
                effects: Annotated[Effects, Form()] = "balanced",
@@ -912,8 +1019,13 @@ def create_app(root: Path = ROOT) -> FastAPI:
                captions: Annotated[Literal["roman", "native", "english"], Form()] = "roman",
                instructions: Annotated[str, Form()] = "") -> dict:
         url = url.strip()
-        if bool(file) == bool(url):
-            raise HTTPException(422, "Choose one video file or one link.")
+        library = library.strip()
+        if sum(map(bool, (file, url, library))) != 1:
+            raise HTTPException(422, "Choose one video file, one link, or one of your videos.")
+        reused: tuple[Path, str] | None = None
+        if library:
+            with app.state.queue.changed:
+                reused = library_path(root, list(app.state.queue.jobs.values()), library)
         if file or chat:
             require_upload_space()
         if vibe not in VIBES:
@@ -931,6 +1043,8 @@ def create_app(root: Path = ROOT) -> FastAPI:
                    "captions": captions, "instructions": instructions, "effects": effects, "music": music,
                    **brand_choice(root / "work", brand)}
         source = name = url
+        if reused:
+            source, name = str(reused[0]), reused[1]
         upload = root / "input/uploads" / job_id
         run = root / "work/web-jobs" / job_id
         try:

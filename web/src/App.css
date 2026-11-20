@@ -270,3 +270,18 @@ html { scroll-behavior: smooth; }
 .edit-words button { font-size: .85rem; }
 .hidden-word { color: var(--muted); text-decoration: line-through; }
 .clip-editor .primary { justify-self: end; }
+.library { margin-top: 64px; }
+.library-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.library-head h2 { margin: 0; font-size: 22px; }
+.library .disk { color: #8a8a8a; font-size: 14px; }
+.library .disk.low { color: #FFE600; }
+.library > .muted { margin: 6px 0 18px; }
+.library-list { display: grid; gap: 10px; }
+.video-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; border-radius: 14px; background: #161616; flex-wrap: wrap; }
+.video-row.chosen { outline: 2px solid #FFE600; }
+.video-meta { display: grid; gap: 4px; min-width: 0; }
+.video-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52ch; }
+.video-meta span { color: #8a8a8a; font-size: 14px; }
+.video-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.primary.small { padding: 8px 14px; font-size: 14px; }
+.compact-button.danger { color: #ff6b6b; }
