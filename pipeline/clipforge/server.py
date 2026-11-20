@@ -29,10 +29,11 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, Json, StrictInt
 
 from . import brands, preferences
+from .clip_editor import ClipEdit, EditorSource, editor_draft, words_path
 from .music import Effects, Music
 from .moments import save_json
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
-from .media import download_path, write_poster
+from .media import download_path, probe, write_poster
 from .moments import VIBES
 from .ops import file_id, remove_job_files, slug, workspace_lock
 
@@ -226,6 +227,11 @@ class JobQueue:
             self.save()
 
     def finish(self, job: dict) -> None:
+        if job.get("active_edit") and job["status"] != "interrupted":
+            job.pop("active_edit")
+            job.pop("edit_render_options")
+            if job["status"] == "error":
+                job.update(status="done", finished_at=time.time())
         self.save()
         status = "error" if job.get("error") and not self.stopping else job["status"]
         if status in TITLES:
@@ -429,6 +435,95 @@ class JobQueue:
             self.save()
             return {"id": job_id, "status": job["status"]}
 
+    def editor(self, job_id: str, index: int, variant: str | None) -> EditorSource:
+        """Read the exact finished version and its original selection under the queue lock."""
+        job = self.get(job_id)
+        if job["status"] == "expired":
+            raise HTTPException(410, "These clips expired.")
+        detail = self.detail(job_id)
+        versions = {c["variant"]: c for c in detail["clips"] if c["index"] == index}
+        if variant is None:
+            variant = "" if "" in versions else next(reversed(versions), "")
+        clip = versions.get(variant)
+        if not clip:
+            raise HTTPException(404, "Finished clip unavailable.")
+        run = self.runs / job_id
+        cache = cache_name(self.root, job)
+        if not cache or not source_path(self.root, job).is_file():
+            raise HTTPException(409, "The source video is unavailable.")
+        work = self.root / "work" / cache
+        snapshot = run / "clips.json"
+        if not snapshot.is_file():
+            snapshot = work / "clips.json"
+        try:
+            selection = json.loads(snapshot.read_text())
+            original = selection["clips"][index - 1]
+            if snapshot.parent == work and original["title"] != clip["title"]:
+                raise HTTPException(409, "The original clip selection is unavailable.")
+            words = json.loads(words_path(work, selection).read_text())
+        except (FileNotFoundError, KeyError, IndexError):
+            raise HTTPException(409, "The cached selection or transcript is unavailable.")
+        duration = selection.get("duration") or next((e["duration"] for e in detail["progress"] if "duration" in e), None)
+        if duration is None:
+            try:
+                duration = probe(source_path(self.root, job))["duration"]
+            except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as exc:
+                raise HTTPException(409, "The source video duration is unavailable.") from exc
+        previous = run / "edits" / f"{variant}.json"
+        prior = json.loads(previous.read_text()) if previous.is_file() else {}
+        metadata = run / "editor" / (variant or "original") / f"{index}.json"
+        state = json.loads(metadata.read_text()) if metadata.is_file() else {}
+        render = job["options"].copy()
+        if variant and not state:
+            # Older versions encoded format/style/language in the variant directory.
+            if variant == variant_name(render, job.get("render_options", {})):
+                render.update(job.get("render_options", {}))
+            render.update(zip(("format", "style", "captions"), variant.split("-")[:3]))
+            render.update({k: v for k, v in (clip.get("editing") or {}).items() if k in ("effects", "music")})
+        render.update(state.get("render", {}))
+        draft = editor_draft(original, clip["hook"], duration, words, state, prior, render)
+        return EditorSource(draft, variant, render, prior, selection)
+
+    def queue_edit(self, job_id: str, index: int, variant: str | None, request: ClipEdit) -> dict:
+        with self.changed:
+            job = self.get(job_id)
+            if job["status"] == "expired":
+                raise HTTPException(410, "These clips expired.")
+            if job["status"] not in ("done", "cancelled", "error"):
+                raise HTTPException(409, "Wait for this job to finish before editing.")
+            source = self.editor(job_id, index, variant)
+            try:
+                request.validate_window(source.draft)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            snapshot = self.runs / job_id / "clips.json"
+            if not snapshot.exists():
+                save_json(snapshot, source.selection)
+            edits = snapshot.parent / "edits"
+            edits.mkdir(parents=True, exist_ok=True)
+            render = source.render
+            base = source.previous.get("base") or source.variant or f"{render.get('format', 'vertical')}-{render['style']}-{render['captions']}"
+            number = job.get("edit_number", 0) + 1
+            while (edits / f"{base}-edit{number}.json").exists():
+                number += 1
+            version = f"{base}-edit{number}"
+            override = request.model_dump()
+            changes = {w["i"]: w for w in source.previous.get("words", [])}
+            changes.update({w["i"]: w for w in override["words"]})
+            override.update(index=index, base=base, words=list(changes.values()))
+            save_json(edits / f"{version}.json", override)
+            before = job.copy()
+            job.update(edit_number=number, active_edit=version, edit_render_options=render)
+            self.queue_render(job, [index])
+            try:
+                self.save()
+            except OSError:
+                job.clear()
+                job.update(before)
+                (edits / f"{version}.json").unlink(missing_ok=True)
+                raise
+            return {"id": job_id, "status": job["status"], "variant": version}
+
     def queue_more(self, job_id: str, request: MoreRequest | None) -> dict:
         with self.changed:
             job = self.get(job_id)
@@ -489,6 +584,10 @@ class JobQueue:
                 rendering = bool(job.get("selected"))
                 render_opts = {**options, **(job.get("render_options") or {})} if rendering else options
                 variant = variant_name(options, job.get("render_options") or {}) if rendering else ""
+                edit = job.get("active_edit")
+                if edit:
+                    render_opts = job["edit_render_options"]
+                    variant = edit
                 out = self.root / "output" / job_id / variant if variant else self.root / "output" / job_id
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
                            "--content", options.get("content", "auto"), "--format", render_opts.get("format", "vertical"),
@@ -498,6 +597,8 @@ class JobQueue:
                            "--style", render_opts["style"], "--captions", render_opts["captions"],
                            "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
+                if edit:
+                    command.extend(["--edit-file", str(run / "edits" / f"{edit}.json")])
                 if options.get("chat"):
                     command.extend(["--chat", str(run / "chat.json")])
                 job.pop("queued_at", None)
@@ -514,7 +615,8 @@ class JobQueue:
                         self.finish(job)
                         continue
                     command.extend(["--queued-render", "--only", ",".join(map(str, pending)),
-                                    "--poster-dir", str(self.root / "output" / job_id)])
+                                    "--poster-dir", str(out if edit else self.root / "output" / job_id),
+                                    "--editor-dir", str(run / "editor" / (variant or "original"))])
                     job["attempt"] = job.get("attempt", 0) + 1
                     job.setdefault("attempt_variants", {})[str(job["attempt"])] = variant
                     progress_file = run / f"render-{job['attempt']}.jsonl"
@@ -549,7 +651,8 @@ class JobQueue:
             code = proc.wait()
             with self.changed:
                 self.active = None
-                if job["status"] not in ("running", "rendering"):
+                # A cancelled process can exit after a new render has been queued.
+                if job["status"] not in ("running", "rendering") or "queued_at" in job:
                     continue
                 events = self.read_events(progress_file)
                 last = events[-1] if events else {}
@@ -617,7 +720,7 @@ class JobQueue:
         return self.jobs[job_id]
 
     def summary(self, job: dict) -> dict:
-        result = {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions", "last_chunk")}
+        result = {k: v for k, v in job.items() if k not in ("source", "candidates", "suggested", "more", "subscriptions", "last_chunk", "edit_render_options")}
         if job["status"] == "uploading" and job["id"] in self.incoming:
             result["upload"] = {**job["upload"], "received": self.incoming[job["id"]]}
         result["expires_at"] = self.expires_at(job)
@@ -641,7 +744,7 @@ class JobQueue:
                         continue  # replaced or deleted render
                     clips[(variant, rank)] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
                         "index": rank, "url": f"/media/{job_id}/{quote(path)}", "variant": variant,
-                        "editing": result.get("editing"),
+                        "editing": result.get("editing"), "duration": result.get("duration"),
                         "format": variant.split("-")[0] if variant else job["options"].get("format", "vertical")}
             return {**self.summary(job), "progress": events, "suggested": suggested,
                     "candidates": job.get("candidates", []), "clips": list(clips.values())}
@@ -665,6 +768,8 @@ class JobQueue:
                 if finished:
                     # Cancelling an extra render keeps the job and its finished clips.
                     job.update(status="done", error=None)
+                    job.pop("active_edit", None)
+                    job.pop("edit_render_options", None)
                     job.setdefault("finished_at", self.last_progress_time(job))
                     job.pop("queued_at", None)
                     self.save()
@@ -881,6 +986,16 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.post("/api/jobs/{job_id}/render", status_code=202)
     def render(job_id: str, request: RenderRequest) -> dict:
         return app.state.queue.choose(job_id, request.clips, request.model_dump(exclude={"clips", "shown"}), request.shown)
+
+    @app.get("/api/jobs/{job_id}/clips/{index}/edit")
+    def editor(job_id: str, index: int, variant: str | None = None) -> dict:
+        queue = app.state.queue
+        with queue.changed:
+            return queue.editor(job_id, index, variant).draft
+
+    @app.post("/api/jobs/{job_id}/clips/{index}/edit", status_code=202)
+    def edit_clip(job_id: str, index: int, request: ClipEdit, variant: str | None = None) -> dict:
+        return app.state.queue.queue_edit(job_id, index, variant, request)
 
     @app.post("/api/jobs/{job_id}/more", status_code=202)
     def more(job_id: str, request: MoreRequest) -> dict:

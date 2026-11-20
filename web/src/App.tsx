@@ -348,7 +348,7 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
           <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
         {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}
-        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} notice={notice} />}
+        {(stage === 'clips' || stage === 'stopped') && !remaking && <Results job={job} notice={notice} refresh={refresh} />}
         {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
           search={query => advance('more', { ...query, output })} remake={() => setRemaking(true)} />}
       </section>

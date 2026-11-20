@@ -15,8 +15,9 @@ from pathlib import Path
 
 from . import brands, facecam, hype, media, moments, music, preferences, reframe, signals, transcribe, voice
 from .captions import assess_words, localize, reliable_captions
+from .clip_editor import caption_overrides, words_path
 from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
-from .moments import VIBES
+from .moments import VIBES, save_json
 from .ops import file_id, slug, workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
 
@@ -121,6 +122,8 @@ def main() -> None:
     ap.add_argument("--separate", choices=["auto", "always", "never"], default="auto",
                     help="isolate vocals for speech analysis (auto for gameplay or noisy audio)")
     ap.add_argument("--queued-render", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--edit-file", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--editor-dir", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--chat", type=Path, help="Twitch or YouTube chat replay JSON")
     ap.add_argument("--replays", action=argparse.BooleanOptionalAction, default=True,
                     help="insert a slow-motion replay at the strongest gaming peak")
@@ -452,14 +455,6 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
     return clips[:count or moments.PAGE_SIZE], words, language, mixed
 
 
-def words_path(work: Path, selection: dict) -> Path:
-    if "words_file" in selection:
-        return work / selection["words_file"]
-    language = selection["settings"][2]
-    localized = work / language / "words.json"
-    return localized if localized.is_file() else work / "words.json"
-
-
 def read_map(work: Path, cache: Path, target: Path, key: str | None = None) -> dict | None:
     for path in (target.with_name("moment_map.json"), cache.with_name("moment_map.json")):
         if path.is_file():
@@ -700,10 +695,25 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
         if args.captions == "english":
             from .captions import english_text
             english_text([clips[r - 1] for r in indices], work)
-        assessed = assess_words(words)
+        override = json.loads(args.edit_file.read_text()) if args.edit_file else None
+        if override and indices != [override["index"]]:
+            raise ValueError("An edit must render only its selected clip.")
+        if override:
+            options = override["options"]
+            args.effects = options["effects"]
+            if not options["music"]:
+                args.music = "off"
+            elif args.music == "off":
+                args.music = "auto"
+        assessed = assess_words([word | {"sourceIndex": i} for i, word in enumerate(words)])
         speech = music.speech_intervals(assessed)
         for i, rank in enumerate(indices, 1):
             c = clips[rank - 1]
+            if override:
+                c = c | {k: override[k] for k in ("start", "end", "hook")}
+                teaser = c.get("teaser")
+                if teaser and not (c["start"] <= teaser["start"] < teaser["end"] <= c["end"]):
+                    c.pop("teaser")
             name = f"{rank:02d}-{slug(c['title'])}"
             log(f"clip {i}/{len(indices)}: {c['title']}")
 
@@ -781,6 +791,11 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                         label["emoji"] = moment["emoji"]
                         moments.remove(moment)
                         break
+            if override:
+                clip_words = caption_overrides(original, clip_words, override["words"])
+            labels = {w.pop("sourceIndex"): w["text"] for w in clip_words}
+            if override and not override["options"]["captions"]:
+                clip_words = []
             clip_step("track", 0.25, "Tracking faces for clip")
             edit_id = hashlib.sha256(json.dumps([spans, slow_index]).encode()).hexdigest()[:20]
             framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
@@ -826,6 +841,8 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 "emphasis": [e.lower() for e in c["emphasis"]],
             }
             props_path = work / f"{name}.props.json"
+            if override:
+                props_path = args.edit_file.with_suffix(".props.json")
             run_props = run_dir / props_path.name
             run_props.write_text(json.dumps(props))
             shutil.copyfile(run_props, props_path)
@@ -845,6 +862,12 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 movie.replace(out)
             log(f"  ✓ {out} (rendered in {time.monotonic() - render_start:.1f}s)")
             result = {key: c[key] for key in ("title", "hook", "score", "reason")}
+            if args.editor_dir:
+                args.editor_dir.mkdir(parents=True, exist_ok=True)
+                render_settings = {"format": args.format, "style": args.style, "captions": args.captions,
+                                   "effects": args.effects, "music": args.music, "brandProps": template}
+                save_json(args.editor_dir / f"{rank}.json", {"labels": labels, "render": render_settings})
+            result["duration"] = props["durationSec"]
             result["editing"] = {"effects": args.effects, "music": args.music if args.music in ("auto", "off", *music.MOODS) else "custom",
                                  "brand": brand["name"] if brand else "ClipForge"}
             clip_step("render", 1, "Finished clip", clip_pct=100, result={**result, "filename": out.name})

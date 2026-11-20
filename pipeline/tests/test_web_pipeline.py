@@ -149,6 +149,55 @@ class WebPipelineTest(unittest.TestCase):
         self.assertEqual(ask.call_count, 3)
         self.assertIn("User wants funny moments", ask.call_args_list[0].args[0])
 
+    def test_manual_edit_applies_to_render_props_and_preserves_source_timings(self) -> None:
+        src = self.root / "talk.mp4"
+        src.write_bytes(b"source")
+        work = cli.WORK_DIR / f"talk-{cli.file_id(src)}"
+        work.mkdir(parents=True)
+        words = [{"text": text, "start": n / 2, "end": (n + 1) / 2, "probability": .95}
+                 for n, text in enumerate(["before", "first", "wrong", "hide", "last", "after"])]
+        (work / "words.json").write_text(json.dumps(words))
+        clip = {"title": "Talk", "hook": "Original", "score": 90, "reason": "Payoff", "emphasis": [],
+                "start": 0, "end": 3, "teaser": {"start": 0, "end": .5}}
+        selection = {"settings": [11, False, "en", False], "clips": [clip]}
+        (work / "clips.json").write_text(json.dumps(selection))
+        edit_file = self.root / "vertical-bold-roman-edit1.json"
+        override = {"index": 1, "start": .5, "end": 2.5, "hook": "Edited hook",
+                    "options": {"effects": "hype", "music": False, "captions": True},
+                    "words": [{"i": 2, "text": "right", "hidden": False}, {"i": 3, "text": "hide", "hidden": True}]}
+        props = []
+        def movie(command: list[str], _progress: Callable[[int], None]) -> None:
+            props.append(json.loads(Path(command[5].removeprefix("--props=")).read_text()))
+            Path(command[4]).touch()
+        cut = self.enterContext(patch.object(cli.media, "cut_edits"))
+        self.enterContext(patch.object(cli.media, "write_poster"))
+        self.enterContext(patch.object(cli.media, "probe", return_value={"width": 640, "height": 360, "duration": 2}))
+        self.enterContext(patch.object(cli, "layout_props", return_value={"format": "square"}))
+        self.enterContext(patch.object(cli.facecam, "opening_faces", return_value={}))
+        self.enterContext(patch.object(cli.music, "onset_frames", return_value=[]))
+        self.enterContext(patch.object(cli, "render_movie", side_effect=movie))
+        self.enterContext(patch.object(cli.transcribe, "transcribe", side_effect=AssertionError))
+        args = ["clipforge", str(src), "--only", "1", "--edit-file", str(edit_file), "--editor-dir", str(self.root / "editor"),
+                "--queued-render", "--music", "off", "--content", "talk", "--no-jumpcuts", "--out-dir", str(self.root / "out"),
+                "--progress-file", str(self.root / "events")]
+        for captions in (True, False):
+            override["options"].update(captions=captions, music=not captions)
+            edit_file.write_text(json.dumps(override))
+            with patch.object(sys, "argv", args), redirect_stdout(StringIO()):
+                cli.main()
+        self.assertEqual(cut.call_args.args[1], [(15, 75)])
+        self.assertEqual((props[0]["durationSec"], props[0]["hook"], props[0]["effects"]), (2, "Edited hook", "hype"))
+        self.assertEqual([(w["text"], w["start"], w["end"]) for w in props[0]["words"]],
+                         [("first", 0, .5), ("right", .5, 1), ("last", 1.5, 2)])
+        self.assertEqual(props[0]["speech"], [[0, 2]])
+        self.assertTrue(all("sourceIndex" not in w for w in props[0]["words"]))
+        self.assertIsNone(props[0]["musicSrc"])
+        self.assertTrue(props[1]["musicSrc"])
+        self.assertEqual(props[1]["words"], [])
+        self.assertEqual(json.loads((self.root / "editor/1.json").read_text())["labels"]["2"], "right")
+        self.assertEqual(json.loads((work / "words.json").read_text()), words)
+        self.assertEqual(json.loads((work / "clips.json").read_text()), selection)
+
     def test_clean_skips_active_jobs_and_preserves_history_and_cli_outputs(self) -> None:
         work = self.root / "work"
         retained = "1" * 32

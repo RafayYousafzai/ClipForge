@@ -258,6 +258,86 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.client.get(clip["url"]).status_code, 404)
         self.assertEqual(self.client.get(f"/media/source/{first}").status_code, 404)
 
+    def test_edit_validates_source_window_and_versions_only_the_finished_rank(self) -> None:
+        job = self.client.post("/api/jobs", files={"file": ("talk.mp4", b"source", "video/mp4")},
+                               data={"clips": "1"}).json()["id"]
+        self.await_process_count(1)
+        analysis = self.processes[0]
+        pick = self.candidate_event(2)
+        run = analysis.progress.parent
+        cache = self.root / "work/talk-cache"
+        cache.mkdir()
+        snapshot = {"clips": pick["candidates"], "source_id": cache.name, "duration": 60,
+                    "words_file": "words.json"}
+        (run / "clips.json").write_text(json.dumps(snapshot))
+        words = [{"start": n, "end": n + .5, "text": f"word{n}"} for n in (2, 16, 32, 60)]
+        (cache / "words.json").write_text(json.dumps(words))
+        analysis.progress.write_text(json.dumps(pick) + "\n")
+        analysis.finish()
+        self.await_process_count(2)
+
+        def finish_render(proc: MockCLI, hook: str) -> dict:
+            proc.output.mkdir(exist_ok=True)
+            (proc.output / "01-talk.mp4").write_bytes(hook.encode())
+            result = pick["candidates"][0] | {"hook": hook, "filename": "01-talk.mp4"}
+            proc.progress.write_text(json.dumps({"stage": "render", "pct": 99, "clip": 1, "result": result,
+                                                 "message": "Finished clip"}) + '\n{"stage":"done","pct":100}\n')
+            proc.finish()
+            return self.await_status(job, "done")
+
+        original = finish_render(self.processes[1], "Wait for it")
+        endpoint = f"/api/jobs/{job}/clips/1/edit"
+        editor = self.client.get(endpoint).json()
+        self.assertEqual((editor["min"], editor["max"]), (15, 60))
+        self.assertEqual([w["i"] for w in editor["words"]], [1, 2])
+        change = {"i": 2, "text": "Corrected", "hidden": False}
+        edit = {"start": 16, "end": 57, "hook": "New hook", "words": [change],
+                "options": {"captions": True, "music": False, "effects": "calm"}}
+        for invalid in ({"start": 14}, {"start": 46}, {"end": 61}, {"end": 34}, {"start": 42, "end": 41},
+                        {"start": True}, {"words": [change, change]}, {"words": [change | {"i": 3}]},
+                        {"words": [change | {"start": 2}]}, {"words": [change | {"text": "  "}]},
+                        {"options": edit["options"] | {"effects": "unknown"}}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.client.post(endpoint, json=edit | invalid).status_code, 422)
+        self.assertEqual(self.client.post(endpoint + "?variant=missing", json=edit).status_code, 404)
+        self.assertEqual(self.client.post(endpoint.replace("/1/", "/2/"), json=edit).status_code, 404)
+        response = self.client.post(endpoint, json=edit)
+        self.assertEqual(response.status_code, 202, response.text)
+        version = response.json()["variant"]
+        self.assertTrue(version.endswith("-edit1"))
+        self.assertEqual(self.client.post(endpoint, json=edit).status_code, 409)
+        self.await_process_count(3)
+        proc = self.processes[2]
+        self.assertEqual(proc.output.name, version)
+        self.assertEqual(proc.command[proc.command.index("--only") + 1], "1")
+        override = Path(proc.command[proc.command.index("--edit-file") + 1])
+        self.assertEqual(override.parent, run / "edits")
+        self.assertEqual(json.loads(override.read_text())["words"], [change])
+        proc.progress.write_text('{"stage":"render","message":"Rendering","pct":75,"clip":1,"clip_pct":55}\n')
+        progress = self.client.get(f"/api/jobs/{job}").json()
+        self.assertIsNone(progress["expires_at"])
+        self.assertEqual(progress["progress"][-1]["variant"], version)
+        self.assertEqual(progress["active_edit"], version)
+        done = finish_render(proc, edit["hook"])
+        self.assertGreater(done["expires_at"], original["expires_at"])
+        self.assertNotIn("active_edit", done)
+        self.assertEqual([self.client.get(c["url"]).content for c in done["clips"]], [b"Wait for it", b"New hook"])
+        endpoint += "?variant=" + version
+        reopened = self.client.get(endpoint).json()
+        self.assertEqual((reopened["start"], reopened["end"], reopened["hook"]), (16, 57, "New hook"))
+        self.assertEqual(reopened["words"][1]["text"], "Corrected")
+        self.assertEqual(reopened["options"], edit["options"])
+        second = self.client.post(endpoint, json=edit | {"words": []}).json()["variant"]
+        self.assertEqual(second, version.removesuffix("1") + "2")
+        self.await_process_count(4)
+        next_override = json.loads((override.parent / f"{second}.json").read_text())
+        self.assertEqual(next_override["words"], [change])
+        self.processes[3].finish(1)
+        failed = self.await_status(job, "done")
+        self.assertTrue(failed["error"])
+        self.assertEqual(failed["clips"], done["clips"])
+        self.assertEqual(json.loads((run / "clips.json").read_text()), snapshot)
+
     def await_process_count(self, count: int) -> None:
         deadline = time.monotonic() + 3
         while len(self.processes) < count and time.monotonic() < deadline:

@@ -1,3 +1,4 @@
+import { ClipEditor } from './ClipEditor'
 import type { ReactNode } from 'react'
 import { useLayoutEffect, useRef, useState } from 'react'
 
@@ -6,7 +7,7 @@ export type Status = 'uploading' | 'upload_failed' | 'queued' | 'running' | 'awa
 export type Job = { id: string; name: string; created_at: string; status: Status; expires_at: number | null; upload?: Upload; error: string | null }
 type Moment = { index: number; title: string; hook: string; score: number; reason: string }
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
-type EventLine = { stage: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
+type EventLine = { stage: string; variant?: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
   duration?: number; language?: string; mixed?: boolean; laugh_count?: number | null; content?: string; snippet?: string; result?: unknown }
 type Editing = { effects: string; music: string; brand: string }
 type RenderOptions = Partial<Editing & { format: string; style: string; captions: string }>
@@ -19,8 +20,9 @@ export type Detail = Job & {
   reserve_count?: number
   new_from?: number | null
   selected?: number[]
+  active_edit?: string
   queued_at?: number
-  clips: (Moment & { url: string; variant?: string; format?: string; editing?: Editing })[]
+  clips: (Moment & { url: string; duration?: number; variant?: string; format?: string; editing?: Editing })[]
   options?: RenderOptions
   render_options?: RenderOptions
   pending_render_options?: RenderOptions
@@ -189,7 +191,7 @@ export function Analysis({ job }: { job: Detail }) {
   </section>
 }
 
-type Preview = Moment & { url: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
+type Preview = Moment & { url: string; variant?: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
 
 function Poster({ clip, jobId, midpoint, open, children, download }: {
   clip: Preview; jobId: string; midpoint?: number; open: () => void; children?: ReactNode; download?: string
@@ -206,56 +208,60 @@ function Poster({ clip, jobId, midpoint, open, children, download }: {
   }
   return <article className="clip-card">
     <div className="poster" onPointerEnter={e => setHover(e.pointerType === 'mouse')} onPointerLeave={stop}>
-      <button className="play-poster" aria-label={`Play ${clip.hook}`} onClick={() => { stop(); open() }}>
+      <button className="play-poster" aria-label={`Play ${clip.hook || clip.title}`} onClick={() => { stop(); open() }}>
         {missingPoster && midpoint != null
           ? <video muted playsInline preload="metadata" src={`/media/source/${jobId}#t=${midpoint}`} />
-          : <img loading="lazy" src={`/media/${jobId}/${clip.index}.poster.jpg`} alt="" onError={() => setMissingPoster(true)} />}
+          : <img loading="lazy" src={clip.variant?.match(/-edit\d+$/) ? `${clip.url.slice(0, clip.url.lastIndexOf('/'))}/${String(clip.index).padStart(2, '0')}.poster.jpg` : `/media/${jobId}/${clip.index}.poster.jpg`} alt="" onError={() => setMissingPoster(true)} />}
         {(hover || download && !clip.duration && measured == null) && <video muted playsInline autoPlay={hover} preload="metadata"
           style={{ opacity: playing ? 1 : 0 }} onPlaying={() => setPlaying(true)}
           onLoadedMetadata={e => { if (download) setMeasured(e.currentTarget.duration) }}
           src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`} />}
       </button>
       {label && <span className="duration">{label}</span>}
-      {download && <a className="poster-action" href={clip.url} download title={download} aria-label={`Download ${clip.hook}`}>↓</a>}
+      {download && <a className="poster-action" href={clip.url} download title={download} aria-label={`Download ${clip.hook || clip.title}`}>↓</a>}
       {children}
     </div>
-    <div className="clip-info"><h3>{clip.hook}</h3><p>Score {clip.score}{label && ` · ${label}`}</p></div>
+    <div className="clip-info"><h3>{clip.hook || clip.title}</h3><p>Score {clip.score}{label && ` · ${label}`}</p></div>
   </article>
 }
 
-function Lightbox({ clips, index, select, close }: {
-  clips: Preview[]; index: number; select: (index: number) => void; close: () => void
+function Lightbox({ clips, index, select, close, editJob, saved }: {
+  clips: Preview[]; index: number; select: (index: number) => void; close: () => void; editJob?: string; saved?: () => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const [editing, setEditing] = useState(false)
   const clip = clips[index]
   useLayoutEffect(() => {
     const node = dialog.current!
     node.showModal()
     return () => node.close()
   }, [])
-  const move = (step: number) => select(clips[(index + step + clips.length) % clips.length].index)
-  return <dialog ref={dialog} className="lightbox" aria-labelledby="preview-title" onCancel={close}
+  const move = (step: number) => select((index + step + clips.length) % clips.length)
+  return <dialog ref={dialog} className={editing ? 'lightbox editing' : 'lightbox'} aria-labelledby="preview-title" onCancel={close}
     onClick={e => { if (e.target === dialog.current) close() }}
     onKeyDown={e => {
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (!editing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault()
         move(e.key === 'ArrowLeft' ? -1 : 1)
       }
     }}>
+    {editing && editJob ? <ClipEditor jobId={editJob} index={clip.index} variant={clip.variant ?? ''}
+      back={() => setEditing(false)} saved={() => { close(); saved?.() }} /> :
     <div className="lightbox-content"><div className="lightbox-actions">
+      {editJob && <button onClick={() => setEditing(true)}>Edit</button>}
       <button aria-label="Previous clip" disabled={clips.length < 2} onClick={() => move(-1)}>←</button>
       <button aria-label="Next clip" disabled={clips.length < 2} onClick={() => move(1)}>→</button>
       <button onClick={close} autoFocus>Close</button></div>
-      <video key={clip.index} src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`}
+      <video key={clip.url + clip.index} src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`}
         controls autoPlay playsInline aria-label={clip.hook} />
-      <h3 id="preview-title">{clip.hook}</h3><p>{clip.reason}</p>
+      <h3 id="preview-title">{clip.hook || clip.title}</h3><p>{clip.reason}</p>
       {clip.start != null && clip.end != null && <small>{formatDuration(clip.start)} – {formatDuration(clip.end)}</small>}
       {!!clip.sparkline?.length && <svg width="112" height="22" viewBox="0 0 112 22" role="img"
         aria-label={`Highlight intensity, peak ${Math.round(Math.max(...clip.sparkline) * 100)}%`}>
         <polyline fill="none" stroke="currentColor" strokeWidth="2" points={clip.sparkline.map((value, i, points) =>
           `${1 + 110 * i / Math.max(1, points.length - 1)},${20 - 18 * value}`).join(' ')} />
       </svg>}
-    </div>
+    </div>}
   </dialog>
 }
 
@@ -285,14 +291,14 @@ export function Picker({ job, busy, choose, children, only, output }: { children
         onChange={e => setSelected(e.target.checked ? [...selected, c.index] : selected.filter(i => i !== c.index))} />
     </Poster>)}</div>
     {current >= 0 && <Lightbox clips={previews} index={current}
-      select={setPreview} close={() => setPreview(null)} />}
+      select={i => setPreview(previews[i].index)} close={() => setPreview(null)} />}
     <div className="render-action"><button className="primary" disabled={busy || !selected.length}
       onClick={() => choose(selected, moments.map(c => c.index))}>Make {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
       <span>{output && <>{output} · </>}≈ {formatDuration(90 * selected.length)}</span></div>
   </section>
 }
 
-export function Results({ job, notice }: { job: Detail; notice: string }) {
+export function Results({ job, notice, refresh }: { job: Detail; notice: string; refresh: () => void }) {
   const [preview, setPreview] = useState<string | null>(null)
   const ratio: Record<string, string> = { vertical: 'Vertical 9:16', landscape: 'Landscape 16:9', square: 'Square 1:1' }
   const lang: Record<string, string> = { roman: 'Auto language', english: 'English', native: 'Native script', auto: 'Auto language' }
@@ -301,14 +307,18 @@ export function Results({ job, notice }: { job: Detail; notice: string }) {
   const label = (variant: string) => {
     const [format, style, captions] = variant ? variant.split('-') : [job.options?.format ?? 'vertical', job.options?.style ?? 'bold', job.options?.captions ?? 'roman']
     const editing = clips.find(c => (c.variant ?? '') === variant)?.editing
-    return [ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions, editing?.brand, editing?.effects, editing && `Music ${editing.music}`].filter(Boolean).join(' · ')
+    const version = variant.match(/-edit(\d+)$/)?.[1]
+    return [version && `Edit ${version}`, ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions, editing?.brand, editing?.effects, editing && `Music ${editing.music}`].filter(Boolean).join(' · ')
   }
+  const editNumber = job.active_edit?.match(/-edit(\d+)$/)?.[1]
   const current = clips.findIndex(c => c.url === preview)
   const rendering = job.status === 'rendering'
-  const pending = rendering ? (job.selected ?? []).filter(i => !('result' in ([...job.progress].reverse().find(e => e.clip === i) ?? {}))) : []
+  const latest = (index: number) => [...job.progress].reverse()
+    .find(e => e.clip === index && (!job.active_edit || e.variant === job.active_edit))
+  const pending = rendering ? (job.selected ?? []).filter(i => !latest(i)?.result) : []
   const card = (clip: Detail['clips'][number]) => {
     const candidate = job.candidates.find(c => c.index === clip.index)
-    return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, duration: candidate?.duration }}
+    return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, duration: clip.duration ?? candidate?.duration }}
       midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download={notice} />
   }
   return <section className="results">
@@ -320,14 +330,15 @@ export function Results({ job, notice }: { job: Detail; notice: string }) {
     </div>)}
     {pending.length > 0 && <div className="clip-group"><h3 className="group-title">In progress</h3><div className="clip-grid">{pending.map(index => {
       const candidate = job.candidates.find(c => c.index === index)
-      const event = [...job.progress].reverse().find(e => e.clip === index)
+      const event = latest(index)
       const pct = event?.clip_pct ?? 0
       return <article className="clip-card" key={`pending-${index}`}>
         <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
           <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
-        <div className="clip-info"><h3>{candidate?.hook}</h3></div></article>
+        <div className="clip-info"><h3>{candidate?.hook || candidate?.title || `Clip ${index}`}</h3>{editNumber && <p>Edit {editNumber}</p>}</div></article>
     })}</div></div>}
-    {current >= 0 && <Lightbox clips={clips.map((c, i) => ({ ...c, index: i }))} index={current}
+    {current >= 0 && <Lightbox clips={clips} index={current} saved={refresh}
+      editJob={['done', 'cancelled', 'error'].includes(job.status) ? job.id : undefined}
       select={i => setPreview(clips[i]?.url ?? null)} close={() => setPreview(null)} />}
   </section>
 }
