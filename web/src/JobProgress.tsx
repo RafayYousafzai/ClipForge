@@ -10,7 +10,7 @@ type Candidate = Moment & { start: number; end: number; duration: number; sparkl
 type EventLine = { stage: string; variant?: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
   duration?: number; language?: string; mixed?: boolean; laugh_count?: number | null; content?: string; snippet?: string; result?: unknown }
 type Editing = { effects: string; music: string; brand: string }
-type RenderOptions = Partial<Editing & { format: string; style: string; captions: string }>
+type RenderOptions = Partial<Editing & { format: string; style: string; captions: string; length: string }>
 export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null

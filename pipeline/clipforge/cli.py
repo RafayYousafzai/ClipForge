@@ -557,6 +557,7 @@ def find_more(args: argparse.Namespace, progress: Progress, work: Path, target: 
     if not excerpt and not (gaming and any(s["start"] <= p["time"] < s["end"] for s in ranked for p in peaks)):
         return 0
     _, cold_open, language, mixed, _, lo, hi = selection["settings"][:7]
+    lo, hi = args.min, args.max  # the web server always passes the requested length (default: the job's)
     reactions = [(max(lo, s["start"]), min(hi, s["end"])) for lo, hi in selection["meta"].get("reactions", [])
                  for s in ranked if lo < s["end"] and s["start"] < hi]
     suggested: dict = {}

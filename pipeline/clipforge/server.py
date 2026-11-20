@@ -103,6 +103,7 @@ def variant_name(options: dict, render: dict) -> str:
 class MoreRequest(BaseModel):
     vibes: list[str]
     instructions: str = ""
+    length: str | None = None
     output: RenderOptions | None = None
 
 
@@ -531,6 +532,8 @@ class JobQueue:
                 raise HTTPException(409, "Wait for this job to finish before requesting more clips.")
             if request and any(v not in VIBES[1:] for v in request.vibes):
                 raise HTTPException(422, "Unknown vibe.")
+            if request and request.length is not None and request.length not in LENGTHS:
+                raise HTTPException(422, "Unknown length.")
             if request is None and not job.get("reserve_count", 0):
                 raise HTTPException(409, "The reserve is empty.")
             if request and request.output:
@@ -580,7 +583,8 @@ class JobQueue:
                 job_id = job["id"]
                 run = self.runs / job_id
                 options = job["options"]
-                lo, hi = LENGTHS[options["length"]]
+                more_query = (job.get("more") or {}).get("query") or {}
+                lo, hi = LENGTHS[more_query.get("length") or options["length"]]
                 rendering = bool(job.get("selected"))
                 render_opts = {**options, **(job.get("render_options") or {})} if rendering else options
                 variant = variant_name(options, job.get("render_options") or {}) if rendering else ""

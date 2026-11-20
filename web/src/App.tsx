@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { FormEvent } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import './App.css'
 import { BrandPage, BrandSelect } from './Brand'
 import { originalFile, prepareUpload, transfer } from './upload'
@@ -35,7 +35,7 @@ const statusLabel: Record<Status, string> = {
 }
 
 type Option = readonly [value: string, label: string]
-const counts = [['auto', 'Auto (choose after analysis)'], ['1', '1'], ['3', '3'], ['5', '5'], ['8', '8']] as const
+const counts = [['auto', 'Auto'], ['1', '1'], ['3', '3'], ['5', '5'], ['8', '8']] as const
 const vibes = [['auto', 'Auto'], ['funny', 'Funny 😂'], ['emotional', 'Emotional 🥹'],
   ['motivational', 'Motivational 🔥'], ['philosophy', 'Philosophy 🧠'], ['controversial', 'Controversial 🌶️'],
   ['educational', 'Educational 📚'], ['storytelling', 'Story 📖']] as const
@@ -52,7 +52,7 @@ type Polish = { effects: string; music: string; brand: string }
 
 function EditingOptions({ value, change }: { value: Polish; change: (next: Polish) => void }) {
   return <>
-    <Options label="Effects intensity" choices={effectLevels} initial="" value={value.effects} onChange={effects => change({ ...value, effects })} />
+    <Options label="Effects" choices={effectLevels} initial="" value={value.effects} onChange={effects => change({ ...value, effects })} />
     <Options label="Music" choices={musicModes} initial="" value={value.music} onChange={music => change({ ...value, music })} />
     <BrandSelect value={value.brand} onChange={brand => change({ ...value, brand })} />
   </>
@@ -62,13 +62,26 @@ const examples = ['only the funniest roasts', 'emotional moments for Instagram']
 function Options({ label, choices, initial, value, onChange, previews = false, wide = false }: {
   label: string; choices: readonly Option[]; initial: string; value: string; onChange: (value: string) => void; previews?: boolean; wide?: boolean
 }) {
-  return <fieldset className={wide ? 'wide' : undefined}><legend>{label}</legend><div className="chips">
+  return <div className={wide ? 'field wide' : 'field'} role="radiogroup" aria-label={label}><span className="field-name">{label}</span><div className="chips">
     {choices.map(([key, title]) => <label className={`chip ${value === key ? 'chosen' : ''} ${previews ? 'preview-chip' : ''}`} key={key}>
       <input type="radio" name={label} value={key} checked={value === key} onChange={() => onChange(key)} />
       {previews && <span className={`sample ${key}`} aria-hidden="true">Make it <b>count.</b></span>}
       <span>{title}</span>{key === initial && label !== 'Clips' && <small>AI pick</small>}
     </label>)}
-  </div></fieldset>
+  </div></div>
+}
+
+function Group({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="group"><h3>{title}</h3>{children}</section>
+}
+
+function LookOptions({ value, change }: { value: Output; change: (next: Output) => void }) {
+  return <Group title="How it looks">
+    <Options label="Format" choices={formats} initial="" value={value.format} onChange={format => change({ ...value, format })} />
+    <Options label="Caption style" choices={styles} initial="" value={value.style} onChange={style => change({ ...value, style })} previews />
+    <Options label="Captions" choices={languages} initial="auto" value={value.captions} onChange={captions => change({ ...value, captions })} />
+    <EditingOptions value={value} change={polish => change({ ...value, ...polish })} />
+  </Group>
 }
 
 async function read<T,>(url: string, init?: RequestInit): Promise<T> {
@@ -191,19 +204,23 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
     </div>
     <label className="instruction-label" htmlFor="instructions">Tell the AI what you want <span>(optional)</span></label>
     <input id="instructions" className="instructions" placeholder={examples[example]} value={instructions} onChange={e => setInstructions(e.target.value)} />
-    <div className="settings">
-      <Options label="Content" choices={contentTypes} initial="auto" value={content} onChange={next => {
-        setContent(next)
-        if (!(next === 'gaming' ? gamingVibes : vibes).some(([value]) => value === vibe)) setVibe('auto')
+    <div className="groups">
+      <Group title="What to find">
+        <Options label="Content" choices={contentTypes} initial="auto" value={content} onChange={next => {
+          setContent(next)
+          if (!(next === 'gaming' ? gamingVibes : vibes).some(([value]) => value === vibe)) setVibe('auto')
+        }} />
+        <Options label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
+        <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
+        <Options label="Length" choices={lengths} initial="medium" value={length} onChange={setLength} />
+      </Group>
+      <LookOptions value={{ ...polish, format, style, captions: language }} change={next => {
+        setFormat(next.format); setStyle(next.style); setLanguage(next.captions)
+        setPolish({ effects: next.effects, music: next.music, brand: next.brand })
       }} />
-      <Options label="Format" choices={formats} initial="" value={format} onChange={setFormat} />
-      <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
-      <Options label="Target length" choices={lengths} initial="medium" value={length} onChange={setLength} />
-      <Options wide label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
-      <Options label="Caption style" choices={styles} initial="bold" value={style} onChange={setStyle} previews />
-      <Options label="Captions language" choices={languages} initial="auto" value={language} onChange={setLanguage} />
-      <EditingOptions value={polish} change={setPolish} />
-      <details className="wide"><summary>Advanced</summary>
+    </div>
+    <div className="advanced">
+      <details><summary>Advanced</summary>
         <label className="instruction-label" htmlFor="chat">Chat replay file <span>(optional)</span></label>
         <input id="chat" type="file" accept=".json,.jsonl,.ndjson" onChange={e => setChat(e.target.files?.[0] ?? null)} />
       </details>
@@ -213,7 +230,7 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
   </form>
 }
 
-type MoreQuery = { vibes: string[]; instructions: string; output?: Output }
+type MoreQuery = { vibes: string[]; instructions: string; length?: string; output?: Output }
 
 type Output = Polish & { format: string; style: string; captions: string }
 
@@ -226,23 +243,24 @@ function MakeMore({ job, busy, output, setOutput, search, remake }: {
   const [instructions, setInstructions] = useState('')
   const made = new Set(job.clips.map(c => c.index)).size
   const vibeChoices: Option[] = [['', made ? 'Same clips' : 'Best moments'], ...(gaming ? gamingVibes : vibes).filter(([v]) => v !== 'auto')]
-  const fresh = vibe !== '' || instructions.trim() !== '' || made === 0
+  const [length, setLength] = useState(job.options?.length ?? 'medium')
+  const fresh = vibe !== '' || instructions.trim() !== '' || made === 0 || length !== (job.options?.length ?? 'medium')
   return <section className="make-more" id="make-more">
     <h2>Make more clips from this video</h2>
     <p className="muted">Uses the same transcript — no re-upload, much faster.</p>
-    <div className="settings">
-      <Options label="Format" choices={formats} initial="" value={output.format} onChange={format => setOutput({ ...output, format })} />
-      <Options label="Captions language" choices={languages} initial="" value={output.captions} onChange={captions => setOutput({ ...output, captions })} />
-      <Options label="Caption style" choices={styles} initial="" value={output.style} onChange={style => setOutput({ ...output, style })} previews />
-      <EditingOptions value={output} change={polish => setOutput({ ...output, ...polish })} />
-      <Options wide label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
+    <div className="groups">
+      <Group title="What to find">
+        <Options label="Moments" choices={vibeChoices} initial="" value={vibe} onChange={setVibe} />
+        <Options label="Length" choices={lengths} initial="" value={length} onChange={setLength} />
+        <div className="field"><label className="field-name" htmlFor="make-instructions">Instructions</label>
+          <input id="make-instructions" className="instructions" value={instructions} disabled={busy}
+            placeholder="optional — e.g. only the funniest fails" onChange={e => setInstructions(e.target.value)} /></div>
+      </Group>
+      <LookOptions value={output} change={setOutput} />
     </div>
-    <label className="field-label" htmlFor="make-instructions">Tell the AI what you want <span>(optional)</span></label>
-    <input id="make-instructions" className="instructions" value={instructions} disabled={busy}
-      placeholder="e.g. only the funniest fails" onChange={e => setInstructions(e.target.value)} />
     <div className="make-more-action">
       <button className="primary" disabled={busy || (!fresh && made === 0)}
-        onClick={() => fresh ? search({ vibes: vibe ? [vibe] : [], instructions }) : remake()}>Make clips →</button>
+        onClick={() => fresh ? search({ vibes: vibe ? [vibe] : [], instructions, length }) : remake()}>Make clips →</button>
       <span className="muted">{fresh ? 'Finds new moments — you choose which to make.' : `Re-makes this job's ${made} ${made === 1 ? 'clip' : 'clips'} with the settings above.`}</span>
     </div>
   </section>
