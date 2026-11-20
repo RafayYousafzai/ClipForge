@@ -141,7 +141,7 @@ def cut_edits(src: Path, spans: list[tuple[int, int]], dst: Path, slow_index: in
     output = "[joined]" if enhance else "[v]"
     filters.append("".join(f"[v{i}]" for i in range(len(spans))) + f"concat=n={len(spans)}:v=1:a=0{output}")
     if enhance:
-        filters.append("[joined]scale=-2:1080:flags=lanczos,hqdn3d=1:1:2:2,unsharp=5:5:0.8[v]")
+        filters.append("[joined]hqdn3d=1:1:2:2,scale=-2:1080:flags=lanczos,unsharp=5:5:0.8[v]")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(origin / FPS),
                     "-t", str((last - origin + 2) / FPS), "-i", str(src),
                     "-filter_complex", ";".join(filters), "-map", "[v]", "-map", audio_join,
