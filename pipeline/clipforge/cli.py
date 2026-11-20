@@ -856,7 +856,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 movie = Path(pending) / out.name
                 render_movie(
                     [remotion, "render", entry, "Clip", str(movie), f"--props={run_props}",
-                     "--concurrency=75%", "--codec=h264", "--hardware-acceleration=if-possible",
+                     "--concurrency=2", "--codec=h264", "--hardware-acceleration=if-possible",
                      "--image-format=jpeg", "--video-bitrate=12M"],
                     lambda pct: clip_step("render", 0.45 + 0.55 * pct / 100, "Rendering clip", clip_pct=pct),
                 )
