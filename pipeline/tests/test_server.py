@@ -319,7 +319,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(progress["progress"][-1]["variant"], version)
         self.assertEqual(progress["active_edit"], version)
         done = finish_render(proc, edit["hook"])
-        self.assertGreater(done["expires_at"], original["expires_at"])
+        self.assertIsNone(done["expires_at"])  # clips are kept until deleted
         self.assertNotIn("active_edit", done)
         self.assertEqual([self.client.get(c["url"]).content for c in done["clips"]], [b"Wait for it", b"New hook"])
         endpoint += "?variant=" + version
