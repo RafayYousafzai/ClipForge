@@ -162,7 +162,7 @@ class JobQueue:
         self.stopping = False
         self.keys = vapid_keys(root / "work/vapid.json")
         self.push_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipforge-push")
-        self.clip_ttl = int(os.environ.get("CLIPFORGE_CLIP_TTL", "3600"))
+        self.clip_ttl = int(os.environ.get("CLIPFORGE_CLIP_TTL", "0"))  # 0 = keep clips forever
         self.stop_sweeping = threading.Event()
         self.sweeper = threading.Thread(target=self.sweep_loop, name="clipforge-expiry")
         self.worker = threading.Thread(target=self.work, name="clipforge-worker")
@@ -284,6 +284,8 @@ class JobQueue:
 
     def expires_at(self, job: dict) -> float | None:
         status = job["status"]
+        if self.clip_ttl <= 0:
+            return None
         if status not in ("done", "cancelled", "error"):
             return None  # picks wait indefinitely; videos are kept
         picking = False
