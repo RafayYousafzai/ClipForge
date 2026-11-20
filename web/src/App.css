@@ -390,3 +390,20 @@ html { scroll-behavior: smooth; }
 .make-more .group { background: #161616; }
 .group .chip:not(.chosen), .group .instructions, .group .brand-field select { background: #232323; }
 .group .chip:not(.chosen):hover { background: #2e2e2e; }
+
+/* Job header: title left, actions + notices right */
+.job-header { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem 3rem; align-items: end; margin-bottom: 32px; }
+.job-title { min-width: 0; }
+.job-title h1 { margin: .9rem 0 .35rem; }
+.job-title .job-name { margin: 0; font-size: 1rem; color: #e6e6e1; }
+.job-title .summary-facts { margin: .25rem 0 0; }
+.job-side { display: grid; gap: .7rem; justify-items: end; min-width: 0; }
+.job-side .job-actions { margin: 0; }
+.job-side .notice, .job-side .expiry-notice { margin: 0; max-width: 46rem; padding: .7rem 1rem; font-size: .9rem; text-align: right; }
+.confirm span { color: var(--muted); }
+@media (max-width: 860px) {
+  .job-header { grid-template-columns: minmax(0, 1fr); }
+  .job-side { justify-items: start; }
+  .job-side .job-actions { justify-content: flex-start; }
+  .job-side .notice, .job-side .expiry-notice { text-align: left; }
+}

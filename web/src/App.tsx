@@ -291,11 +291,11 @@ function CopyLink({ id }: { id: string }) {
   const [message, setMessage] = useState('')
   async function copy() {
     const url = new URL('/job/' + id, location.origin).href
-    try { await navigator.clipboard.writeText(url); setMessage('Link copied') }
-    catch { setMessage(url) }
+    try { await navigator.clipboard.writeText(url); setMessage('Copied ✓') }
+    catch { window.prompt('Copy this link', url) }
+    window.setTimeout(() => setMessage(''), 2000)
   }
-  return <><button className="compact-button" onClick={copy}>Copy link</button>
-    <span role="status" className="copy-feedback">{message}</span></>
+  return <button className="compact-button" onClick={copy} aria-live="polite">{message || 'Copy link'}</button>
 }
 
 function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
@@ -361,20 +361,23 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   const reveal = (job.reserve_count ?? 0) > 0 && <button className="compact-button" disabled={pending} onClick={() => advance('show-more')}>Show more (free)</button>
   return <section className="job-view">
     <header className="job-header">
-      <button className="compact-button" onClick={newJob}>← New job</button>
-      <div className="job-heading"><h1>{statusLabel[job.status]}<em>.</em></h1>
-        <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p></div>
-      {done && job.notice && <p className="notice" role="status">{job.notice}</p>}
-      {done && job.clips.length > 0 && <div className="expiry-notice">{notice}
-        <a className="primary small" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>
-      </div>}
-      <div className="summary-row">{done && <JobSummary job={job} />}
-        <div className="job-actions">{done && !remaking && <a className="primary small" href="#make-more">+ Make more clips</a>}<CopyLink id={job.id} />{confirm ? <div className="confirm">
+      <div className="job-title">
+        <button className="compact-button" onClick={newJob}>← New job</button>
+        <h1>{statusLabel[job.status]}<em>.</em></h1>
+        <p className="job-name" title={displayTitle(job.name)}>{displayTitle(job.name)}</p>
+        {done && <JobSummary job={job} />}
+      </div>
+      <div className="job-side">
+        <div className="job-actions">{done && !remaking && <a className="primary small" href="#make-more">+ Make more clips</a>}
+          {done && job.clips.length > 0 && <a className="primary small" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>}
+          <CopyLink id={job.id} />{confirm ? <div className="confirm">
           <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
           <button disabled={pending} onClick={remove}>{confirm === 'cancel' ? 'Yes, cancel' : 'Yes, remove'}</button>
           <button onClick={() => setConfirm(null)}>Keep job</button></div> :
           <button className="compact-button" onClick={() => setConfirm(live ? 'cancel' : 'remove')}>{live ? 'Cancel job' : 'Remove'}</button>}
         </div>
+        {done && job.notice && <p className="notice" role="status">{job.notice}</p>}
+        {done && job.clips.length > 0 && <p className="expiry-notice">{notice}</p>}
       </div>
     </header>
     {job.status === 'expired' ? <p>These clips expired and were deleted. Upload the video again to make new clips.</p> :
