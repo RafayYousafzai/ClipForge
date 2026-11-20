@@ -252,8 +252,8 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   const [output, setOutput] = useState(() => ({
     format: job.options?.format ?? 'vertical', style: job.options?.style ?? 'bold', captions: job.options?.captions ?? 'auto' }))
   const [remaking, setRemaking] = useState(false)
-  async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[] }) {
-    if (action === 'render') { data = { ...data, ...output } as { clips: number[] }; setRemaking(false) }
+  async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[]; shown: number[] }) {
+    if (action === 'render') { data = { ...data, ...output } as { clips: number[]; shown: number[] }; setRemaking(false) }
     setPending(true)
     setError('')
     try {
@@ -324,8 +324,8 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         </>}
         {stage === 'analysis' && <Analysis job={job} />}
         {stage === 'pick' && <p>{retention}</p>}
-        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>{reveal}</Picker>}
-        {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={clips => advance('render', { clips })}>
+        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={(clips, shown) => advance('render', { clips, shown })}>{reveal}</Picker>}
+        {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={(clips, shown) => advance('render', { clips, shown })}>
           <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
         {done && !remaking && <a className="more-toggle jump-make" href="#make-more">+ Make more clips</a>}

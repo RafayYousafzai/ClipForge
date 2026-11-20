@@ -13,6 +13,9 @@ dependencies = [
     "python-multipart>=0.0.34",
     "yt-dlp>=2026.10.26",
     "pywebpush>=2.5.0",
+    "demucs>=4.1.0",
+    "speechbrain>=1.1.1",
+    "soundfile>=0.14.0",
 ]
 
 [project.scripts]

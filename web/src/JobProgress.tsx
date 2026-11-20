@@ -12,6 +12,7 @@ export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
   content?: string
+  tuned?: boolean
   candidates: Candidate[]
   reserve_count?: number
   new_from?: number | null
@@ -254,7 +255,7 @@ function Lightbox({ clips, index, select, close }: {
   </dialog>
 }
 
-export function Picker({ job, busy, choose, children, only, output }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[]) => void; only?: number[]; output?: string }) {
+export function Picker({ job, busy, choose, children, only, output }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[], shown: number[]) => void; only?: number[]; output?: string }) {
   const available = only ? job.candidates.filter(c => only.includes(c.index)) : job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
   const firstNew = job.new_from ?? 1
   const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
@@ -271,6 +272,7 @@ export function Picker({ job, busy, choose, children, only, output }: { children
   return <section className="picker">
     <header className="pick-banner">
       <h2>{only ? `Re-make ${moments.length} ${moments.length === 1 ? 'clip' : 'clips'} as ${output}` : `AI found ${moments.length} ${moments.length === 1 ? 'moment' : 'moments'} — recommends ${recommended}`}</h2>
+      {job.tuned && <ul className="analysis-facts"><li>Tuned to your picks</li></ul>}
       <p>{only ? 'Untick any you don’t need.' : job.suggested?.why}</p>
     </header>
     <div className="section-heading"><div className="quick-picks">{presets.map(([label, n]) => <button key={label} disabled={busy} onClick={() => setSelected(top(n))}>{label}</button>)}</div>{children}</div>
@@ -281,7 +283,7 @@ export function Picker({ job, busy, choose, children, only, output }: { children
     {current >= 0 && <Lightbox clips={previews} index={current}
       select={setPreview} close={() => setPreview(null)} />}
     <div className="render-action"><button className="primary" disabled={busy || !selected.length}
-      onClick={() => choose(selected)}>Make {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
+      onClick={() => choose(selected, moments.map(c => c.index))}>Make {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
       <span>{output && <>{output} · </>}≈ {formatDuration(90 * selected.length)}</span></div>
   </section>
 }

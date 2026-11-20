@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, Json, StrictInt
 
+from . import preferences
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path, write_poster
 from .moments import VIBES
@@ -58,6 +59,7 @@ def video_name(name: str) -> str:
 
 class RenderRequest(BaseModel):
     clips: list[StrictInt]
+    shown: list[StrictInt] | None = None
     format: Literal["vertical", "landscape", "square"] | None = None
     style: Literal["bold", "clean", "neon"] | None = None
     captions: Literal["auto", "roman", "english", "native"] | None = None
@@ -371,7 +373,8 @@ class JobQueue:
         job["chosen_at"] = job["queued_at"]
         self.changed.notify()
 
-    def choose(self, job_id: str, indices: list[int], render: dict | None = None) -> dict:
+    def choose(self, job_id: str, indices: list[int], render: dict | None = None,
+               shown: list[int] | None = None) -> dict:
         with self.changed:
             job = self.get(job_id)
             if job["status"] not in ("awaiting_choice", "done"):
@@ -379,10 +382,19 @@ class JobQueue:
             render = {k: v for k, v in (render or {}).items() if v}
             if render.get("captions") == "auto":
                 render["captions"] = "roman"  # roman = native language's Latin script; English stays English
-            job["render_options"] = render
             available = {c["index"] for c in job["candidates"]}
             if not indices or len(indices) != len(set(indices)) or not available.issuperset(indices):
                 raise HTTPException(422, "Choose one or more distinct candidate ranks from this job.")
+            visible = set(shown) if shown is not None else available
+            if not set(indices) <= visible <= available:
+                raise HTTPException(422, "Displayed candidates must include the selected ranks.")
+            snapshot = self.runs / job_id / "clips.json"
+            selection = json.loads(snapshot.read_text()) if snapshot.is_file() else {"clips": job["candidates"]}
+            candidates = [{**clip, "index": i} for i, clip in enumerate(selection["clips"], 1) if i in visible]
+            preferences.record(self.root / "work/preferences.json", job_id, candidates, indices,
+                               moment_map=snapshot.with_name("moment_map.json"),
+                               reactions=selection.get("meta", {}).get("reactions", []))
+            job["render_options"] = render
             self.queue_render(job, indices)
             self.save()
             return {"id": job_id, "status": job["status"]}
@@ -464,7 +476,7 @@ class JobQueue:
                         job.update(status="done", error=None, finished_at=time.time())
                         self.finish(job)
                         continue
-                    command.extend(["--only", ",".join(map(str, pending)),
+                    command.extend(["--queued-render", "--only", ",".join(map(str, pending)),
                                     "--poster-dir", str(self.root / "output" / job_id)])
                     job["attempt"] = job.get("attempt", 0) + 1
                     job.setdefault("attempt_variants", {})[str(job["attempt"])] = variant
@@ -511,7 +523,7 @@ class JobQueue:
                     job.update(status=more["previous"] if more else "error", error=reason or f"ClipForge exited with code {code}.")
                 elif not rendering and last.get("stage") == "pick":
                     job.update(status="awaiting_choice", choice_at=time.time(), candidates=last["candidates"], suggested=last["suggested"])
-                    job.update(content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
+                    job.update(tuned=last.get("tuned", False), content=last.get("content", options.get("content", "auto")), reserve_count=last.get("reserve_count", 0), new_from=last.get("new_from"))
                     if more and last.get("added") == 0:
                         job["status"] = more["previous"]
                     if not more and options["clips"] != "auto":
@@ -818,7 +830,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
 
     @app.post("/api/jobs/{job_id}/render", status_code=202)
     def render(job_id: str, request: RenderRequest) -> dict:
-        return app.state.queue.choose(job_id, request.clips, request.model_dump(exclude={"clips"}))
+        return app.state.queue.choose(job_id, request.clips, request.model_dump(exclude={"clips", "shown"}), request.shown)
 
     @app.post("/api/jobs/{job_id}/more", status_code=202)
     def more(job_id: str, request: MoreRequest) -> dict:

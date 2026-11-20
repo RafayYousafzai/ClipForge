@@ -119,12 +119,6 @@ class FindMoreTest(unittest.TestCase):
             self.assertEqual(json.loads(snapshot.read_text())["clips"][:10], original)
             probe.assert_not_called()
             transcribe.assert_not_called()
-            with patch.object(cli, "render") as render:
-                with patch.object(sys, "argv", ["clipforge", str(src), "--only", "11,26"]):
-                    cli.main()
-                clips, ranks = render.call_args.args[5:7]
-                self.assertEqual(ranks, [11, 26])
-                self.assertEqual([clips[i - 1]["title"] for i in ranks], ["Moment 2615", "Moment 362"])
             # An independent web job on this source starts with its own first page.
             other = root / "web-job"
             other.mkdir()
@@ -132,6 +126,12 @@ class FindMoreTest(unittest.TestCase):
             self.assertEqual(separate["candidates"], initial["candidates"])
             self.assertEqual(separate["reserve_count"], 15)
             self.assertEqual(ask.call_count, 28)
+            with patch.object(cli, "render") as render:
+                with patch.object(sys, "argv", ["clipforge", str(src), "--only", "11,26"]):
+                    cli.main()
+                clips, ranks = render.call_args.args[5:7]
+                self.assertEqual(ranks, [11, 26])
+                self.assertEqual([clips[i - 1]["title"] for i in ranks], ["Moment 2615", "Moment 362"])
             # Old snapshots have no map or reserve. Rebuild the map once from cached words.
             (job / "moment_map.json").unlink()
             snapshot.write_text(json.dumps({"clips": original, "settings": [7, False, "en", False, None, 20, 45],

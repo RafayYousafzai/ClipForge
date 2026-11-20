@@ -23,7 +23,7 @@ def section_schema(gaming: bool = False) -> dict:
     }
 
 
-def save_json(path: Path, data: dict) -> None:
+def save_json(path: Path, data: dict | list[dict]) -> None:
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as pending:
         json.dump(data, pending, indent=2)
     Path(pending.name).replace(path)

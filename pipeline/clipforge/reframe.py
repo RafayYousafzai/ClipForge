@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
@@ -71,11 +72,14 @@ def rms(path: Path) -> np.ndarray:
 def winners(frames: list[dict[int, Face]], energy: np.ndarray, words: list[dict]) -> list[int | None]:
     result = []
     reference = max(.004, float(np.percentile(energy, 80))) if len(energy) else .004
+    active: list[dict | None] = [None] * len(frames)
+    for word in words:
+        for tick in range(max(0, math.floor(word["start"] * HZ)), min(len(frames), math.ceil(word["end"] * HZ))):
+            active[tick] = word
+    evidence: dict[int, Counter[int]] = defaultdict(Counter)
     for i, faces in enumerate(frames):
         scores = []
-        if i < len(energy) and energy[i] > .002 and any(
-            w["start"] < (i + 1) / HZ and w["end"] > i / HZ for w in words
-        ):
+        if i < len(energy) and energy[i] > .002 and active[i] is not None:
             # A centered six-sample window also gives the opening shot mouth evidence.
             window = range(max(0, i - 2), min(len(energy), len(frames), i + 4))
             for identity in faces:
@@ -95,6 +99,18 @@ def winners(frames: list[dict[int, Face]], energy: np.ndarray, words: list[dict]
         scores.sort(reverse=True)
         confident = scores and scores[0][0] >= .012 ** 2 and (len(scores) == 1 or scores[0][0] > 1.35 * scores[1][0])
         result.append(scores[0][1] if confident else None)
+        if confident and active[i].get("speaker") is not None:
+            evidence[active[i]["speaker"]][scores[0][1]] += 1
+    # Use confident lip votes to resolve ambiguous frames of the same speaker.
+    # Reacquired faces have new track IDs, so consider only currently visible tracks.
+    for i, word in enumerate(active):
+        if word is None or i >= len(energy) or energy[i] <= .002:
+            continue
+        votes = evidence.get(word.get("speaker"))
+        if votes:
+            visible = sorted(((votes[k], k) for k in frames[i]), reverse=True)
+            if visible and visible[0][0] >= 3 and (len(visible) == 1 or visible[0][0] > 1.5 * visible[1][0]):
+                result[i] = visible[0][1]
     # Bridge short gaps between Whisper words only while the same face stays on screen.
     for start in range(1, len(result)):
         previous = result[start - 1]

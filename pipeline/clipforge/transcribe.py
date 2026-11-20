@@ -46,7 +46,7 @@ def decode_score(samples: np.ndarray, language: str) -> float:
     return score
 
 
-def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
+def resolve_language(audio: Path | Callable[[], Path], cache: Path) -> tuple[str, bool]:
     if cache.exists():
         decision = json.loads(cache.read_text())
         # Old (v1) caches are trusted except "hi", which v1 often got wrong on English speech.
@@ -55,7 +55,7 @@ def resolve_language(audio: Path, cache: Path) -> tuple[str, bool]:
 
     window = 30 * 16000
     hi_wins = informative = 0
-    with wave.open(str(audio), "rb") as wav:
+    with wave.open(str(audio() if callable(audio) else audio), "rb") as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM16 audio")
         length = wav.getnframes()
@@ -130,14 +130,24 @@ def transcribe(audio: Path, cache: Path, language: str, on_sample: Callable[[str
 
 def to_timed_lines(words: list[dict], max_chars: int = 200) -> str:
     """Compact transcript for the LLM: '[123.4] sentence...' per line."""
-    lines, buf, line_start = [], [], None
-    for w in words:
-        if line_start is None:
-            line_start = w["start"]
-        buf.append(w["text"])
-        if w["text"][-1:] in ".?!" or sum(len(x) + 1 for x in buf) > max_chars:
-            lines.append(f"[{line_start:.1f}] {' '.join(buf)}")
-            buf, line_start = [], None
-    if buf:
-        lines.append(f"[{line_start:.1f}] {' '.join(buf)}")
+    lines: list[str] = []
+    buf: list[str] = []
+    start = 0.
+    speaker = None
+
+    def flush() -> None:
+        if buf:
+            label = f"S{speaker}: " if speaker is not None else ""
+            lines.append(f"[{start:.1f}] {label}{' '.join(buf)}")
+            buf.clear()
+
+    for word in words:
+        if word.get("speaker") != speaker:
+            flush()
+        if not buf:
+            start, speaker = word["start"], word.get("speaker")
+        buf.append(word["text"])
+        if word["text"].endswith((".", "?", "!")) or sum(len(t) + 1 for t in buf) > max_chars:
+            flush()
+    flush()
     return "\n".join(lines)

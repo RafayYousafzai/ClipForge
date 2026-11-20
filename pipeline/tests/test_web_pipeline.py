@@ -93,6 +93,8 @@ class WebPipelineTest(unittest.TestCase):
 
         ask = self.enterContext(patch("clipforge.select_clips.ask_claude", side_effect=respond))
         self.enterContext(patch.object(cli.media, "probe", return_value={"width": 1920, "height": 1080, "fps": 30, "duration": 31}))
+        self.enterContext(patch.object(cli.voice, "diarize", side_effect=lambda _, words: [
+            {**word, "speaker": 1} for word in words]))
         audio = self.enterContext(patch.object(cli.media, "extract_audio", side_effect=lambda _, dst: dst.touch()))
         self.enterContext(patch.object(cli.signals, "detect_reactions", return_value=[]))
         self.enterContext(patch.object(cli.media, "cut_edits"))

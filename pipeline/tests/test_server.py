@@ -216,7 +216,11 @@ class ServerTest(unittest.TestCase):
         endpoint = f"/api/jobs/{first}/render"
         for invalid in ([], [0], [4], [2, 2], [True], ["2"]):
             self.assertEqual(self.client.post(endpoint, json={"clips": invalid}).status_code, 422)
-        self.assertEqual(self.client.post(endpoint, json={"clips": [3, 1]}).json()["status"], "rendering")
+        self.assertEqual(self.client.post(endpoint, json={"clips": [3], "shown": [1]}).status_code, 422)
+        self.assertEqual(self.client.post(endpoint, json={"clips": [3, 1], "shown": [1, 3]}).json()["status"], "rendering")
+        feedback = json.loads((self.root / "work/preferences.json").read_text())[first]
+        self.assertEqual(len(feedback), 2)
+        self.assertTrue(all(row["picked"] for row in feedback.values()))
         self.assertEqual(self.client.post(endpoint, json={"clips": [2]}).status_code, 409)
         self.assertEqual(len(self.processes), 2)
         preview = self.client.get(f"/media/source/{first}", headers={"Range": "bytes=0-4"})
@@ -269,6 +273,8 @@ class ServerTest(unittest.TestCase):
         render = self.processes[1]
         self.assertEqual(render.command[render.command.index("--only") + 1], "1,2,3")
         self.assertEqual(self.await_status(job, "rendering")["selected"], [1, 2, 3])
+        self.assertIn("--queued-render", render.command)
+        self.assertFalse((self.root / "work/preferences.json").exists())
         render.progress.write_text('{"stage":"done","pct":100,"message":"Finished"}\n')
         render.finish()
         self.await_status(job, "done")

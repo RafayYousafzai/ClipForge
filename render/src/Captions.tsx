@@ -8,6 +8,11 @@ const palettes = {
   neon: {box: '#5afae4', ink: '#071f2c', size: 80, shadow: '0 3px #412269, 0 6px #26103e, 0 0 18px #bc65ff'},
 };
 
+const speakerBoxes = {
+  bold: ['#ffce32', '#ffb98f', '#f4d890', '#ffb7be', '#e6d69e', '#fbc491'],
+  neon: ['#5afae4', '#c3a8ff', '#92d8ff', '#ffb0e1', '#adf0a1', '#f4d996'],
+};
+
 export type Band = [number, number];
 
 // Choose the nearest clear space. For an extreme close-up, minimize the overlap.
@@ -58,14 +63,16 @@ export function Captions({chunk = [], emoji, faces, style, family, preferredY, s
         transform: `scaleX(${Math.min(1, available / rowWidth(row))})`}}>
         {row.map(i => {
           const word = chunk[i];
+          const box = style !== 'clean' && word.speaker
+            ? speakerBoxes[style][word.speaker - 1] ?? palette.box : palette.box;
           const age = frame - Math.ceil(word.start * fps);
           const spoken = age >= 0 && frame < word.end * fps && hasCaptionText(word.text);
           const scale = isMarked(word) ? interpolate(age, [0, 2, 5, 8], [.88, 1.16, .98, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})
             : .76 + .24 * bounce(Math.max(0, age));
           return <span key={i} style={{visibility: age < 0 ? 'hidden' : 'visible', flexShrink: 0, whiteSpace: 'pre',
-            background: spoken ? palette.box : undefined, color: spoken ? palette.ink : 'white',
+            background: spoken ? box : undefined, color: spoken ? palette.ink : 'white',
             padding: '0 .09em', borderRadius: '.17em', WebkitTextStroke: spoken ? '0' : undefined,
-            boxShadow: spoken ? `0 0 21px ${palette.box}64` : undefined,
+            boxShadow: spoken ? `0 0 21px ${box}64` : undefined,
             textShadow: spoken ? '0 2px 1px #0002' : palette.shadow,
             transform: `scale(${scale}) rotate(${spoken ? 1.7 * (i % 2 ? 1 : -1) : 0}deg)`,
           }}>{word.text}</span>;

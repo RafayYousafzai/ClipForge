@@ -286,7 +286,8 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                  reactions: list[Reaction] | None = None, vibe: str = "auto",
                  suggested: dict | None = None, moment_map: list[dict] | None = None,
                  excerpts: list[dict] | None = None, gaming: bool = False,
-                 peaks: list[dict] | None = None, duration: float | None = None) -> list[dict]:
+                 peaks: list[dict] | None = None, duration: float | None = None,
+                 preference: str = "") -> list[dict]:
     end = duration or max((w["end"] for w in words), default=0)
     windows = [(words, 0, math.inf)]
     if gaming:
@@ -331,6 +332,8 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                                language_guidance=("This is Hindi/Hinglish. Write hooks and titles in Hinglish Roman script."
                                                   if hinglish else ""),
                                preference=f"User preference, follow if reasonable: {instructions}" if instructions else "")
+        if preference:
+            prompt += "\n" + preference
         bounds = [s for s in unmapped if lo <= s["start"] and s["end"] <= hi]
         if gaming and not transcript.strip():
             if moment_map is not None:
@@ -368,7 +371,7 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
                   "suggested": suggestion_schema}, "required": ["ranked", "suggested"]}
         result = ask_claude("Rank the strongest distinct gaming highlights across the stream. "
                             "Return candidate IDs in order and a recommendation. "
-                            f"Requested vibe: {vibe}. Preference: {instructions[:1000]}\n"
+                            f"Requested vibe: {vibe}. Preference: {instructions[:1000]}\n{preference}\n"
                             + json.dumps(rows, ensure_ascii=False), schema, model)
         ranked = []
         for i in dict.fromkeys(result["ranked"]):
