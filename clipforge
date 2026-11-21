@@ -5,8 +5,12 @@ root="$(cd "$(dirname "$0")" && pwd)"
 python="$root/pipeline/.venv/bin/python"
 pidfile="$root/work/server.pid"
 logfile="$root/work/server.log"
-port="${CLIPFORGE_PORT:-7861}"
-https_port="${CLIPFORGE_HTTPS_PORT:-8443}"
+# main serves 7860 (funnel 443); any other branch serves 7861 (funnel 8443)
+if [[ "$(git -C "$root" branch --show-current 2>/dev/null)" == main ]]; then
+  port="${CLIPFORGE_PORT:-7860}"; https_port="${CLIPFORGE_HTTPS_PORT:-443}"
+else
+  port="${CLIPFORGE_PORT:-7861}"; https_port="${CLIPFORGE_HTTPS_PORT:-8443}"
+fi
 url="http://127.0.0.1:$port"
 command="${1:-}"
 
