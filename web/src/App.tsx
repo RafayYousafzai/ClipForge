@@ -106,6 +106,7 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
   const [videos, setVideos] = useState<Video[]>([])
   const [free, setFree] = useState<number | null>(null)
   const [confirm, setConfirm] = useState('')
+  const [allVideos, setAllVideos] = useState(false)
   const load = () => read<{ videos: Video[]; free_bytes: number }>('/api/library')
     .then(data => { setVideos(data.videos); setFree(data.free_bytes) }).catch(() => {})
   useEffect(() => { load() }, [])
@@ -120,7 +121,7 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
     <div className="panel-head"><h2>Your videos</h2><span className="counter">{videos.length}</span></div>
     <p className="panel-note">Reuse without uploading again. Clips and videos stay until you delete them.
       {free !== null && <span className={free < 10e9 ? 'disk low' : 'disk'}> {gb(free)} free{free < 10e9 && ' — delete old videos'}</span>}</p>
-    <div className="library-list">{videos.map(v => <article key={v.key} className={`video-row ${selected === v.key ? 'chosen' : ''}`}>
+    <div className="library-list">{(allVideos ? videos : videos.slice(0, 4)).map(v => <article key={v.key} className={`video-row ${selected === v.key ? 'chosen' : ''}`}>
       <div className="video-meta"><strong title={v.name}>{displayTitle(v.name)}</strong>
         <span>{clock(v.duration)} · {gb(v.size)} · {new Date(v.added * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{v.jobs ? ` · ${v.jobs} ${v.jobs === 1 ? 'job' : 'jobs'}` : ''}</span></div>
       <div className="video-actions">
@@ -130,6 +131,7 @@ function Library({ selected, onSelect }: { selected: string; onSelect: (video: V
           <button type="button" className="compact-button" onClick={() => setConfirm('')}>Keep</button></>
           : <button type="button" className="compact-button" onClick={() => setConfirm(v.key)}>Delete</button>}
       </div></article>)}</div>
+    {videos.length > 4 && <button className="compact-button show-all" onClick={() => setAllVideos(!allVideos)}>{allVideos ? 'Show less' : `Show all ${videos.length}`}</button>}
   </section>
 }
 
@@ -427,6 +429,7 @@ export default function App() {
   const brandPage = location.pathname.replace(/\/$/, '') === '/brand'
   const [id, setId] = useState(selectedId)
   const [video, setVideo] = useState<Video | null>(null)
+  const [allJobs, setAllJobs] = useState(false)
   const displayed = useRef<{ id: string; stage: string } | null>(null)
   const sessionJobs = useRef(new Set<string>())
   const [jobs, setJobs] = useState<Job[]>([])
@@ -518,10 +521,11 @@ export default function App() {
       {!jobs.length ? <div className="history-empty"><div className="film" aria-hidden="true"><i /></div>
         <strong>{loaded ? 'No jobs yet' : error ? 'History unavailable' : 'Loading history…'}</strong>
         {loaded && <p>Your videos and clips will appear here.</p>}</div> :
-        <ul>{jobs.map(j => <li key={j.id} className={j.status === 'expired' ? 'expired' : undefined}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
+        <ul>{(allJobs ? jobs : jobs.slice(0, 6)).map(j => <li key={j.id} className={j.status === 'expired' ? 'expired' : undefined}><a href={`/job/${j.id}`} aria-current={j.id === id ? 'page' : undefined} onClick={e => {
           if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(j.id) }
         }}>
           <strong>{displayTitle(j.name)}</strong><span>{new Date(j.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · {statusLabel[j.status]}{j.status === 'uploading' && j.upload && ` ${uploadPercent(j.upload)}%`}</span>
         </a></li>)}</ul>}
+      {jobs.length > 6 && <button className="compact-button show-all" onClick={() => setAllJobs(!allJobs)}>{allJobs ? 'Show less' : `Show all ${jobs.length}`}</button>}
     </section><Library selected={video?.key ?? ''} onSelect={setVideo} /></aside>}</main></>
 }

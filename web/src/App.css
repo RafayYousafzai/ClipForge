@@ -407,3 +407,7 @@ html { scroll-behavior: smooth; }
   .job-side .job-actions { justify-content: flex-start; }
   .job-side .notice, .job-side .expiry-notice { text-align: left; }
 }
+/* No nested scrollbars: sidebar and lists flow with the page */
+.sidebar { position: static; max-height: none; overflow: visible; }
+.history ul { max-height: none; overflow: visible; }
+.show-all { display: block; margin: .25rem auto 1rem; }
