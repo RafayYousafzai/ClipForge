@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field, Json, StrictInt
 from . import brands, preferences
 from .clip_editor import ClipEdit, EditorSource, editor_draft, words_path
 from .music import Effects, Music
-from .moments import save_json
+from .moments import json_default, save_json
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path, probe, write_poster
 from .moments import VIBES
@@ -169,7 +169,7 @@ class JobQueue:
 
     def save(self) -> None:
         pending = self.history.with_suffix(".tmp")
-        pending.write_text(json.dumps(list(self.jobs.values()), indent=2))
+        pending.write_text(json.dumps(list(self.jobs.values()), indent=2, default=json_default))
         pending.replace(self.history)
 
     def start(self) -> None:

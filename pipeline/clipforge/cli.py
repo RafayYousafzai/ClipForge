@@ -17,7 +17,7 @@ from . import brands, facecam, hype, media, moments, music, preferences, reframe
 from .captions import assess_words, localize, reliable_captions
 from .clip_editor import caption_overrides, words_path
 from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
-from .moments import VIBES, save_json
+from .moments import VIBES, json_default, save_json
 from .ops import file_id, slug, workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
 
@@ -44,7 +44,7 @@ class Progress:
         self.pct = pct
         if self.path:
             with self.path.open("a") as stream:
-                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}) + "\n")
+                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}, default=json_default) + "\n")
 
 
 def byte_size(value: int) -> str:
@@ -845,7 +845,7 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             if override:
                 props_path = args.edit_file.with_suffix(".props.json")
             run_props = run_dir / props_path.name
-            run_props.write_text(json.dumps(props))
+            run_props.write_text(json.dumps(props, default=json_default))
             shutil.copyfile(run_props, props_path)
 
             out = out_dir / f"{name}.mp4"

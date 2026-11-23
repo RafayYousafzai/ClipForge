@@ -23,9 +23,16 @@ def section_schema(gaming: bool = False) -> dict:
     }
 
 
+def json_default(value):
+    """numpy scalars/arrays (from audio signals) -> plain Python for JSON."""
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def save_json(path: Path, data: dict | list[dict]) -> None:
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as pending:
-        json.dump(data, pending, indent=2)
+        json.dump(data, pending, indent=2, default=json_default)
     Path(pending.name).replace(path)
 
 
