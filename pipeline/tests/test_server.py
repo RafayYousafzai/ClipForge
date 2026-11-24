@@ -447,6 +447,42 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/jobs/{queued}").json()["status"], "removed")
         self.assertEqual(self.client.get(f"/api/jobs/{queued}").status_code, 404)
 
+    def test_preview_quality_fast_mode_and_hd_upgrade(self) -> None:
+        job = self.submit(clips="1", quality="draft", fast="true")
+        self.await_status(job, "running")
+        analysis = self.processes[0]
+        self.assertIn("--fast", analysis.command)
+        self.assertEqual(analysis.command[analysis.command.index("--quality") + 1], "draft")
+        pick = self.candidate_event(2)
+        analysis.progress.write_text(json.dumps(pick) + "\n")
+        analysis.finish()
+        self.await_process_count(2)
+        draft_proc = self.processes[1]
+        self.assertEqual(draft_proc.command[draft_proc.command.index("--quality") + 1], "draft")
+        draft_proc.output.mkdir(exist_ok=True)
+        (draft_proc.output / "01-comedy-1.mp4").write_bytes(b"draft-540p")
+        draft_result = pick["candidates"][0] | {"filename": "01-comedy-1.mp4", "quality": "draft"}
+        draft_proc.progress.write_text(json.dumps({"stage": "render", "pct": 99, "clip": 1, "result": draft_result,
+                                                   "message": "Finished clip"}) + '\n{"stage":"done","pct":100}\n')
+        draft_proc.finish()
+        done = self.await_status(job, "done")
+        self.assertEqual(done["clips"][0]["quality"], "draft")
+        # Upgrade preview clip to 1080p HD in place.
+        res = self.client.post(f"/api/jobs/{job}/upgrade", json={"clips": [1], "variant": ""})
+        self.assertEqual(res.status_code, 202, res.text)
+        self.await_process_count(3)
+        hd_proc = self.processes[2]
+        self.assertEqual(hd_proc.command[hd_proc.command.index("--quality") + 1], "hd")
+        self.assertEqual(hd_proc.command[hd_proc.command.index("--only") + 1], "1")
+        (hd_proc.output / "01-comedy-1.mp4").write_bytes(b"full-1080p-hd")
+        hd_result = pick["candidates"][0] | {"filename": "01-comedy-1.mp4", "quality": "hd"}
+        hd_proc.progress.write_text(json.dumps({"stage": "render", "pct": 99, "clip": 1, "result": hd_result,
+                                                "message": "Finished clip"}) + '\n{"stage":"done","pct":100}\n')
+        hd_proc.finish()
+        upgraded = self.await_status(job, "done")
+        self.assertEqual(upgraded["clips"][0]["quality"], "hd")
+        self.assertEqual(self.client.get(upgraded["clips"][0]["url"]).content, b"full-1080p-hd")
+
     def test_restart_partial_upload_retries_from_acknowledged_offset(self) -> None:
         other = self.root / "resuming"
         with TestClient(create_app(other)) as first:

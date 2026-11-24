@@ -45,15 +45,87 @@ const gamingVibes = [['auto', 'Auto'], ['action', 'Action'], ['funny', 'Funny �
   ['clutch', 'Clutch'], ['rage', 'Rage'], ['wholesome', 'Wholesome'], ['drama', 'Drama']] as const
 const lengths = [['short', 'Short 15–30s'], ['medium', 'Medium 30–45s'], ['long', 'Long 45–90s']] as const
 const languages = [['auto', 'Auto'], ['roman', 'Hinglish'], ['english', 'English'], ['native', 'Native']] as const
-const styles = [['bold', 'Bold'], ['clean', 'Clean'], ['neon', 'Neon']] as const
+const styles = [['bold', 'Viral Bold'], ['clean', 'Editorial'], ['pill', 'Soft Pill'], ['kinetic', 'Kinetic'], ['neon', 'Neon']] as const
+const hookStyles = [['auto', 'Auto'], ['editorial', 'Editorial'], ['glass', 'Glass'], ['pill', 'Pill'], ['off', 'Off']] as const
 const effectLevels = [['calm', 'Calm'], ['balanced', 'Balanced'], ['hype', 'Hype']] as const
-const musicModes = [['auto', 'Auto'], ['off', 'Off'], ['hype', 'Hype'], ['funny', 'Funny'], ['emotional', 'Emotional'], ['chill', 'Chill']] as const
-type Polish = { effects: string; music: string; brand: string }
+const musicModes = [['auto', 'Auto'], ['off', 'Off (Clean)'], ['hype', 'Hype'], ['funny', 'Funny'], ['emotional', 'Emotional'], ['chill', 'Chill']] as const
+const qualityModes = [['draft', 'Preview (540p · fast)'], ['hd', 'Full HD (1080p)']] as const
+const aiModes = [['best', 'Best (Opus)'], ['fast', 'Fast (Sonnet)']] as const
+type CustomTrack = { id: string; name: string; label: string; size: number }
+type Polish = { effects: string; music: string; brand: string; hook_style: string; quality: 'draft' | 'hd' }
+
+function MusicSelector({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const [tracks, setTracks] = useState<CustomTrack[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [error, setError] = useState('')
+  const picker = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch(window.location.origin + '/api/music', { signal: controller.signal })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => { if (data?.tracks && !controller.signal.aborted) setTracks(data.tracks) })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [])
+  async function upload(file: File) {
+    setUploading(true)
+    setError('')
+    try {
+      const form = new FormData()
+      form.set('file', file)
+      const res = await fetch(window.location.origin + '/api/music', { method: 'POST', body: form })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof body.detail === 'string' ? body.detail : 'Could not upload audio track.')
+      setTracks(body.tracks ?? [])
+      if (body.id) onChange(body.id)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not upload audio track.')
+    } finally {
+      setUploading(false)
+    }
+  }
+  async function remove(track: CustomTrack) {
+    setError('')
+    try {
+      const res = await fetch(window.location.origin + '/api/music/' + encodeURIComponent(track.name), { method: 'DELETE' })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(typeof body.detail === 'string' ? body.detail : 'Could not remove track.')
+      setTracks(body.tracks ?? [])
+      if (value === track.id) onChange('auto')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove track.')
+    }
+  }
+  return <div className="field" role="radiogroup" aria-label="Music">
+    <span className="field-name">Music</span>
+    <div className="chips">
+      {musicModes.map(([key, title]) => <label className={`chip ${value === key ? 'chosen' : ''}`} key={key}>
+        <input type="radio" name="Music" value={key} checked={value === key} onChange={() => onChange(key)} />
+        <span>{title}</span>
+      </label>)}
+      {tracks.map(t => <label className={`chip ${value === t.id ? 'chosen' : ''}`} key={t.id}>
+        <input type="radio" name="Music" value={t.id} checked={value === t.id} onChange={() => onChange(t.id)} />
+        <span>♪ {t.label}</span>
+        <button type="button" className="chip-remove" aria-label={`Delete ${t.label}`} onClick={e => { e.preventDefault(); e.stopPropagation(); void remove(t) }}>×</button>
+      </label>)}
+      <button type="button" className="music-upload" disabled={uploading} onClick={() => picker.current?.click()}>
+        {uploading ? 'Uploading…' : '+ Upload track'}
+      </button>
+      <input ref={picker} hidden type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4" onChange={e => {
+        if (e.target.files?.[0]) void upload(e.target.files[0])
+        e.target.value = ''
+      }} />
+      {error && <small role="alert">{error}</small>}
+    </div>
+  </div>
+}
 
 function EditingOptions({ value, change }: { value: Polish; change: (next: Polish) => void }) {
   return <>
+    <Options label="Quality" choices={qualityModes} initial="" value={value.quality} onChange={q => change({ ...value, quality: q as 'draft' | 'hd' })} />
+    <Options label="Hook card" choices={hookStyles} initial="auto" value={value.hook_style} onChange={hook_style => change({ ...value, hook_style })} />
     <Options label="Effects" choices={effectLevels} initial="" value={value.effects} onChange={effects => change({ ...value, effects })} />
-    <Options label="Music" choices={musicModes} initial="" value={value.music} onChange={music => change({ ...value, music })} />
+    <MusicSelector value={value.music} onChange={music => change({ ...value, music })} />
     <BrandSelect value={value.brand} onChange={brand => change({ ...value, brand })} />
   </>
 }
@@ -140,7 +212,8 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
   useEffect(() => { if (video) { setFile(null); setUrl('') } }, [video])
   const [content, setContent] = useState('auto')
   const [format, setFormat] = useState('vertical')
-  const [polish, setPolish] = useState({ effects: 'balanced', music: 'auto', brand: 'default' })
+  const [polish, setPolish] = useState<Polish>({ effects: 'balanced', music: 'auto', brand: 'default', hook_style: 'auto', quality: 'draft' })
+  const [aiMode, setAiMode] = useState<'best' | 'fast'>('best')
   const [chat, setChat] = useState<File | null>(null)
   const [url, setUrl] = useState('')
   const [instructions, setInstructions] = useState('')
@@ -169,7 +242,7 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
     if (busy) return
     if (!file && !url.trim() && !video) { setError('Paste a video link, choose a file, or pick one of your videos.'); return }
     const options = { ...polish, content, format, clips: count, vibe, length, style, instructions,
-      captions: language === 'auto' ? 'roman' : language }
+      fast: aiMode === 'fast', captions: language === 'auto' ? 'roman' : language }
     enableSound()
     setBusy(true)
     setError('')
@@ -182,7 +255,7 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
       if (video) data.set('library', video.key)
       else data.set('url', url.trim())
       if (chat) data.set('chat', chat)
-      for (const [key, value] of Object.entries(options)) data.set(key, value)
+      for (const [key, value] of Object.entries(options)) data.set(key, String(value))
       const job = await read<{ id: string }>('/api/jobs', { method: 'POST', body: data })
       onCreated(job.id)
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not submit video.'); setBusy(false) }
@@ -215,10 +288,11 @@ function Studio({ onCreated, video, setVideo }: { onCreated: (id: string, file?:
         <Options label="Vibe" choices={content === 'gaming' ? gamingVibes : vibes} initial="auto" value={vibe} onChange={setVibe} />
         <Options label="Clips" choices={counts} initial="auto" value={count} onChange={setCount} />
         <Options label="Length" choices={lengths} initial="medium" value={length} onChange={setLength} />
+        <Options label="AI speed" choices={aiModes} initial="" value={aiMode} onChange={v => setAiMode(v as 'best' | 'fast')} />
       </Group>
       <LookOptions value={{ ...polish, format, style, captions: language }} change={next => {
         setFormat(next.format); setStyle(next.style); setLanguage(next.captions)
-        setPolish({ effects: next.effects, music: next.music, brand: next.brand })
+        setPolish({ effects: next.effects, music: next.music, brand: next.brand, hook_style: next.hook_style, quality: next.quality })
       }} />
     </div>
     <div className="advanced">
@@ -329,10 +403,12 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
     previous.current = job.status
     return () => { document.title = title }
   }, [job.status, live, pct])
-  const [output, setOutput] = useState(() => {
+  const [output, setOutput] = useState<Output>(() => {
     const options = { ...job.options, ...job.render_options, ...job.pending_render_options }
     return { effects: options.effects ?? 'balanced', music: options.music ?? 'off', brand: options.brand ?? 'none',
-      format: options.format ?? 'vertical', style: options.style ?? 'bold', captions: options.captions ?? 'auto' }
+      hook_style: options.hook_style ?? 'auto', quality: (options.quality === 'draft' ? 'draft' : 'hd'),
+      format: options.format ?? 'vertical',
+      style: options.style ?? 'bold', captions: options.captions ?? 'auto' }
   })
   const [remaking, setRemaking] = useState(false)
   async function advance(action: 'render' | 'retry' | 'more' | 'show-more', data?: MoreQuery | { clips: number[]; shown: number[] }) {
@@ -344,6 +420,16 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
       refresh()
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not update this job.') }
+    finally { setPending(false) }
+  }
+  async function upgradeClips(indices: number[], variant = '') {
+    setPending(true)
+    setError('')
+    try {
+      await read(`/api/jobs/${job.id}/upgrade`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clips: indices, variant }) })
+      refresh()
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not upgrade clips to HD.') }
     finally { setPending(false) }
   }
   async function remove() {
@@ -360,6 +446,9 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
   const ratio: Record<string, string> = { vertical: '9:16', landscape: '16:9', square: '1:1' }
   const outputLabel = `${ratio[output.format] ?? output.format} · ${output.style} · ${languages.find(([v]) => v === output.captions)?.[1] ?? output.captions}`
   const madeIndices = [...new Set(job.clips.map(c => c.index))]
+  const draftClips = job.clips.filter(c => c.quality === 'draft')
+  const firstDraftVariant = draftClips[0]?.variant ?? ''
+  const draftInFirstVariant = draftClips.filter(c => (c.variant ?? '') === firstDraftVariant).map(c => c.index)
   const reveal = (job.reserve_count ?? 0) > 0 && <button className="compact-button" disabled={pending} onClick={() => advance('show-more')}>Show more (free)</button>
   return <section className="job-view">
     <header className="job-header">
@@ -371,6 +460,8 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
       </div>
       <div className="job-side">
         <div className="job-actions">{done && !remaking && <a className="primary small" href="#make-more">+ Make more clips</a>}
+          {done && draftInFirstVariant.length > 0 && <button type="button" className="primary small" disabled={pending}
+            onClick={() => upgradeClips(draftInFirstVariant, firstDraftVariant)}>↑ Upgrade {draftInFirstVariant.length === 1 ? 'clip' : `all ${draftInFirstVariant.length}`} to HD</button>}
           {done && job.clips.length > 0 && <a className="primary small" href={`/api/jobs/${job.id}/download.zip`} download>Download all (.zip)</a>}
           <CopyLink id={job.id} />{confirm ? <div className="confirm">
           <span>{confirm === 'cancel' ? 'Stop processing this video?' : 'Remove this job and its files?'}</span>
@@ -411,11 +502,16 @@ function JobView({ job, refresh, newJob, transferring, resume, uploadError }: {
         </>}
         {stage === 'analysis' && <Analysis job={job} />}
         {stage === 'pick' && <p>{retention}</p>}
-        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel} choose={(clips, shown) => advance('render', { clips, shown })}>{reveal}</Picker>}
-        {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel} choose={(clips, shown) => advance('render', { clips, shown })}>
+        {stage === 'pick' && <Picker key={job.new_from ?? 0} job={job} busy={pending} output={outputLabel}
+          quality={output.quality} setQuality={quality => setOutput(o => ({ ...o, quality }))}
+          choose={(clips, shown) => advance('render', { clips, shown })}>{reveal}</Picker>}
+        {done && remaking && <Picker only={madeIndices} job={job} busy={pending} output={outputLabel}
+          quality={output.quality} setQuality={quality => setOutput(o => ({ ...o, quality }))}
+          choose={(clips, shown) => advance('render', { clips, shown })}>
           <button className="compact-button" onClick={() => setRemaking(false)}>Back</button></Picker>}
         {stage === 'stopped' && job.status === 'interrupted' && <button className="primary" disabled={pending} onClick={() => advance('retry')}>Retry</button>}
-        {(stage === 'clips' || stage === 'stopped') && !remaking && (job.clips.length > 0 || !done) && <Results job={job} notice={notice} refresh={refresh} />}
+        {(stage === 'clips' || stage === 'stopped') && !remaking && (job.clips.length > 0 || !done) && <Results job={job} notice={notice} refresh={refresh}
+          busy={pending} onUpgrade={(indices, variant) => upgradeClips(indices, variant)} />}
         {done && !remaking && <MakeMore job={job} busy={pending} output={output} setOutput={setOutput}
           search={query => advance('more', { ...query, output })} remake={() => setRemaking(true)} />}
       </section>

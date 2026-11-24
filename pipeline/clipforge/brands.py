@@ -16,7 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field, Json
 from .moments import save_json
 
 Color = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]
-Font = Literal["Montserrat", "Arial", "Georgia", "Verdana"]
+Font = Literal[
+    "Montserrat", "Avenir Next", "DIN Condensed", "Futura",
+    "Didot", "Baskerville", "Helvetica Neue", "Arial", "Georgia", "Verdana",
+]
 Logo = Annotated[str, Field(pattern=r"^[0-9a-f]{64}\.png$")]
 
 

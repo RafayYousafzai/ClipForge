@@ -1,15 +1,67 @@
 import {getInfo} from '@remotion/google-fonts/Montserrat';
-import {useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useMemo, useRef, useState} from 'react';
 import {
   AbsoluteFill, Audio, Img, Freeze, Sequence, OffthreadVideo, cancelRender, continueRender, delayRender, interpolate,
   staticFile, useCurrentFrame, useVideoConfig,
 } from 'remotion';
 import {Captions, type Band} from './Captions';
+import {HookCard, resolveHookStyle} from './HookCard';
 import {activeCaption, chunkWords} from './timeline';
 import {gamingView} from './Gaming';
-import {intensity, musicGain, scheduleEffects, type Effect} from './effects';
+import {intensity, jumpCutZoom, musicGain, scheduleEffects, type Effect} from './effects';
+import {safeBounds} from './safeZone';
 import {soundCues} from './sound';
-import type {ClipProps, Segment, Word} from './types';
+import type {Box, ClipProps, Segment, Word} from './types';
+
+function WideVideo({src, sw, sh, width, height}: {
+  src: string; sw: number; sh: number; width: number; height: number;
+}) {
+  const bg = useRef<HTMLCanvasElement>(null);
+  const bw = Math.max(64, Math.round(width / 6));
+  const bh = Math.max(64, Math.round(height / 6));
+  const paint = useCallback((frame: CanvasImageSource) => {
+    const ctx = bg.current?.getContext('2d');
+    if (!ctx || (frame instanceof HTMLVideoElement && frame.readyState < 2)) return;
+    const cover = Math.max(bw / sw, bh / sh);
+    const dw = sw * cover, dh = sh * cover;
+    ctx.drawImage(frame, (bw - dw) / 2, (bh - dh) / 2, dw, dh);
+  }, [bw, bh, sw, sh]);
+  return <>
+    <canvas ref={bg} width={bw} height={bh} style={{
+      position: 'absolute', width, height,
+      filter: 'blur(8px) brightness(0.42)', transform: 'scale(1.15)',
+    }}/>
+    <OffthreadVideo muted src={src} onVideoFrame={paint} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
+  </>;
+}
+
+type SplitPanel = {source: Box; viewport: Box; radius: number};
+
+function SplitVideo({src, trimBefore, panels, width, height}: {
+  src: string; trimBefore: number; panels: SplitPanel[]; width: number; height: number;
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const paint = useCallback((frame: CanvasImageSource) => {
+    const ctx = canvas.current?.getContext('2d');
+    if (!ctx || (frame instanceof HTMLVideoElement && frame.readyState < 2)) return;
+    ctx.clearRect(0, 0, width, height);
+    for (const p of panels) {
+      ctx.save();
+      if (p.radius > 0 && typeof ctx.roundRect === 'function') {
+        ctx.beginPath();
+        ctx.roundRect(p.viewport[0], p.viewport[1], p.viewport[2], p.viewport[3], p.radius);
+        ctx.clip();
+      }
+      ctx.drawImage(frame, ...p.source, ...p.viewport);
+      ctx.restore();
+    }
+  }, [panels, width, height]);
+  return <>
+    <canvas ref={canvas} width={width} height={height} style={{position: 'absolute', width, height}}/>
+    <OffthreadVideo muted src={src} trimBefore={trimBefore} onVideoFrame={paint}
+      style={{position: 'absolute', opacity: 0, width: 1, height: 1}}/>
+  </>;
+}
 
 const {fontFamily} = getInfo();
 const font = new FontFace(fontFamily, `url("${staticFile('fonts/Montserrat-latin.woff2')}")`, {weight: '900'});
@@ -24,7 +76,6 @@ const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
 const normalize = (text: string) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 
 const family = `${fontFamily}, "Kohinoor Devanagari", "Noto Sans Devanagari", sans-serif`;
-const grain = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="n"><feTurbulence type="fractalNoise" baseFrequency=".82" numOctaves="2" stitchTiles="stitch"/></filter><rect width="100%" height="100%" filter="url(#n)"/></svg>')}")`;
 
 type VisualProps = ClipProps & {
   chunks: Word[][];
@@ -33,16 +84,11 @@ type VisualProps = ClipProps & {
   showOverlays?: boolean;
 };
 
-function hookCenter(preferred: number, half: number, height: number, faces: Band[], maxShift: number) {
-  if (!half) return undefined;
-  const candidates = [preferred, half, height - half, ...faces.flatMap(([a, b]) => [a - half, b + half])];
-  return candidates.filter(y => Math.abs(y - preferred) <= maxShift && y >= half && y <= height - half &&
-    faces.every(([a, b]) => y + half <= a || y - half >= b))
-    .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))[0];
-}
-
-function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, hook, showOverlays = true,
-  replayFrames, onsetFrames, effects = 'balanced', brand, style = 'bold', chunks, events, keywords}: VisualProps) {
+function Visuals({
+  format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [], segments, hookFrame = 0, hookFaces, hook,
+  hookStyle = 'auto', hookHighlight, showOverlays = true, replayFrames, cutFrames = [], onsetFrames,
+  effects = 'balanced', brand, style = 'bold', safeZone, burnedCaptionBand, chunks, events, keywords,
+}: VisualProps) {
   const frame = useCurrentFrame();
   const {fps, width, height, durationInFrames} = useVideoConfig();
   const time = frame / fps;
@@ -63,13 +109,16 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   const onset = onsetFrames?.filter(f => f <= frame).at(-1);
   const pulse = showOverlays && onset !== undefined ? Math.max(0, 1 - (frame - onset) / (.14 * fps)) : 0;
   const replayZoom = replaying ? interpolate(frame - replayFrames[0], [0, .22 * fps], [1, 1 + .12 * power], clamp) : 1;
-  const zoom = replayZoom + punch * .13 * power + shake * .045 + whip * .06 + pulse * .014 * power;
+  const cutZoom = jumpCutZoom(frame, cutFrames, fps, power, !gaming && layout === 'single' && !replaying);
+  const zoom = replayZoom * cutZoom + punch * .10 * power + shake * .045 + whip * .055 + pulse * .011 * power;
   const shift = (whip * .022 + shake * .009 * Math.cos(age * 115)) * width;
   const captionFamily = brand ? `"${brand.font}", ${family}` : family;
   const landscape = format === 'landscape';
   const overlayScale = Math.min(width / 1080, height / 1920);
+  const safe = safeBounds(format, width, height, safeZone);
   const legacyCenter = crop.length > 1
     ? interpolate(time, crop.map(k => k.t), crop.map(k => k.x), clamp) : crop[0]?.x ?? .5;
+
   function position(key: 'cropX' | 'cropY' | 'topX' | 'topY' | 'bottomX' | 'bottomY' | 'cropHeight' | 'topHeight' | 'bottomHeight', shot?: Segment) {
     const fallback = key.endsWith('Height') ? .23 : .5;
     const points = shot?.positions;
@@ -79,42 +128,63 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
       if (next === 0) return points[0][key] ?? fallback;
       const a = points[next - 1], b = points[next];
       const from = a[key] ?? fallback, to = b[key] ?? fallback;
-      return shot?.fit === undefined && Math.abs(to - from) > .035 ? from : interpolate(time, [a.t, b.t], [from, to], clamp);
+      if (b.cut) return from;
+      return interpolate(time, [a.t, b.t], [from, to], clamp);
     }
     return points?.[0]?.[key] ?? shot?.[key] ?? (key === 'cropX' ? legacyCenter : fallback);
   }
+
   const src = staticFile(videoSrc);
   const trimBefore = frame === 0 ? hookFrame : 0;
   const openingFaces = hookFaces?.[frame + (layout === 'single' || layout === 'split' ? trimBefore : 0)] ?? [];
+
   function projectFaces(w: number, h: number, left: number, top: number, offset: number, panelHeight: number): Band[] {
     return openingFaces.flatMap(([x, y, fw, fh]) => {
       const a = Math.max(0, top + y * h), b = Math.min(panelHeight, top + (y + fh) * h);
       return left + x * w < width && left + (x + fw) * w > 0 && a < b ? [[offset + a, offset + b]] : [];
     });
   }
-  function panel(prefix: 'crop' | 'top' | 'bottom', offset: number, panelHeight: number) {
+
+  function panel(prefix: 'crop' | 'top' | 'bottom', offset: number, panelHeight: number, rounded = false) {
     const scale = Math.max(width / srcWidth, panelHeight / srcHeight);
     const w = srcWidth * scale, h = srcHeight * scale;
     const cy = position(`${prefix}Y`, segment);
     const left = Math.min(0, Math.max(width - w, width / 2 - w * position(`${prefix}X`, segment)));
-    const top = Math.min(0, Math.max(panelHeight - h, panelHeight / 2 - h * cy));
+    // Rule-of-thirds upper headroom on vertical single shots keeps faces cinematic and clear of captions.
+    const anchorRatio = layout === 'single' && !landscape ? 0.36 : 0.45;
+    const top = Math.min(0, Math.max(panelHeight - h, panelHeight * anchorRatio - h * cy));
     let face: Band | undefined;
     if (segment?.[`${prefix}Y`] !== undefined || segment?.positions?.some(p => p[`${prefix}Y`] !== undefined)) {
       const center = top + h * cy;
-      const half = h * position(`${prefix}Height`, segment) / 2 + 30;
+      const half = h * position(`${prefix}Height`, segment) / 2 + 28;
       face = [offset + Math.max(0, center - half), offset + Math.min(panelHeight, center + half)];
     }
-    const view = <div key={prefix} style={{position: 'absolute', top: offset, width, height: panelHeight, overflow: 'hidden'}}>
+    const view = <div key={prefix} style={{
+      position: 'absolute', top: offset, width, height: panelHeight, overflow: 'hidden',
+      borderRadius: rounded ? 16 * overlayScale : 0,
+    }}>
       <OffthreadVideo src={src} muted trimBefore={trimBefore} style={{
         position: 'absolute', width: w, height: h, maxWidth: 'none', left, top,
       }}/>
     </div>;
+    const splitPanel: SplitPanel = {
+      source: [-left / scale, -top / scale, width / scale, panelHeight / scale],
+      viewport: [0, offset, width, panelHeight],
+      radius: rounded ? 16 * overlayScale : 0,
+    };
     const faces = projectFaces(w, h, left, top, offset, panelHeight);
     if (face) faces.push(face);
-    return {view, faces};
+    return {view, splitPanel, faces};
   }
-  const panels = layout === 'single' ? [panel('crop', 0, height)] : layout === 'split'
-    ? [panel('top', 0, height / 2), panel('bottom', height / 2, height / 2)] : [];
+
+  const splitGap = Math.round(8 * overlayScale);
+  const splitHalf = Math.floor((height - splitGap) / 2);
+  const panels = layout === 'single'
+    ? [panel('crop', 0, height)]
+    : layout === 'split'
+      ? [panel('top', 0, splitHalf, true), panel('bottom', splitHalf + splitGap, height - splitHalf - splitGap, true)]
+      : [];
+
   const game = segment && gaming
     ? gamingView(segment, src, srcWidth, srcHeight, width, height, position('cropX', segment),
       kind === 'shake' ? age * fps : Infinity, openingFaces, power) : undefined;
@@ -127,58 +197,59 @@ function Visuals({format = 'vertical', videoSrc, srcWidth, srcHeight, crop = [],
   const active = activeCaption(chunks, time);
   const emojiWord = kind === 'sticker' && age < .75 ? event?.word : undefined;
   faces = faces.map(([a, b]) => [(a - height / 2) * zoom + height / 2, (b - height / 2) * zoom + height / 2]);
-  const hookEnd = Math.min(2.5, durationInFrames / fps);
-  const visible = Boolean(hook && showOverlays && time < hookEnd);
-  const card = useRef<HTMLDivElement>(null);
-  const [cardHeight, setCardHeight] = useState(0);
-  useLayoutEffect(() => {
-    if (!visible || !card.current) return;
-    const node = card.current;
-    const measure = () => setCardHeight(node.offsetHeight);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [visible, hook, layout, width, height]);
-  const half = cardHeight ? cardHeight / 2 + 1 : 0;
-  const maxShift = game?.divider ? half + 16 * overlayScale : height;
-  const hookY = visible ? hookCenter(game?.divider || height * .18, half, height, faces, maxShift) : undefined;
-  const captionObstacles: Band[] = hookY === undefined ? faces : [...faces, [hookY - half, hookY + half]];
-  const fade = interpolate(time, [Math.max(0, hookEnd - 0.25), hookEnd], [1, 0], clamp);
 
-  return <AbsoluteFill style={{backgroundColor: '#191b21', overflow: 'hidden', fontFamily: captionFamily, fontWeight: 900}}>
-    {videoSrc && <AbsoluteFill style={{filter: `contrast(1.08) saturate(1.15) sepia(.05) blur(${whip * 6}px)`,
-      transform: `translateX(${shift}px) scale(${zoom})`}}>
+  // Avoid stacking captions directly over detected burned-in subtitles on wide/full frames.
+  const obstacles: Band[] = [...faces];
+  if (burnedCaptionBand && (layout === 'full' || layout === 'wide')) {
+    const fitScale = Math.min(width / srcWidth, height / srcHeight);
+    const vh = srcHeight * fitScale;
+    const vTop = (height - vh) / 2;
+    obstacles.push([vTop + burnedCaptionBand[0] * vh, vTop + burnedCaptionBand[1] * vh]);
+  }
+
+  const hookEnd = Math.min(2.5, durationInFrames / fps);
+  const resolvedHookStyle = resolveHookStyle(hookStyle, style);
+  const hookVisible = Boolean(hook && showOverlays && resolvedHookStyle !== 'off' && time < hookEnd);
+  const [hookBand, setHookBand] = useState<Band | undefined>(undefined);
+  const handleHookBand = useCallback((next: Band | undefined) => {
+    setHookBand(prev => (prev?.[0] === next?.[0] && prev?.[1] === next?.[1]) ? prev : next);
+  }, []);
+  const captionObstacles: Band[] = hookVisible && hookBand ? [...obstacles, hookBand] : obstacles;
+
+  return <AbsoluteFill style={{backgroundColor: '#0e1015', overflow: 'hidden', fontFamily: captionFamily, fontWeight: 900}}>
+    {videoSrc && <AbsoluteFill style={{
+      filter: whip > 0.01 ? `blur(${whip * 6}px)` : undefined,
+      transform: `translateX(${shift}px) scale(${zoom})`,
+    }}>
       {game?.view}
       {layout === 'full' && <OffthreadVideo muted src={src} style={{width, height, objectFit: 'contain'}}/>}
-      {layout === 'wide' && <>
-        <OffthreadVideo muted src={src} style={{width, height, objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>
-        <OffthreadVideo muted src={src} style={{position: 'absolute', width, height, objectFit: 'contain'}}/>
-      </>}
-      {panels.map(p => p.view)}
-      {layout === 'split' && <div style={{position: 'absolute', top: height / 2 - 2, width, height: 4, background: 'white'}}/>}
+      {layout === 'wide' && <WideVideo src={src} sw={srcWidth} sh={srcHeight} width={width} height={height}/>}
+      {layout === 'split'
+        ? <SplitVideo src={src} trimBefore={trimBefore} panels={panels.map(p => p.splitPanel)} width={width} height={height}/>
+        : panels.map(p => p.view)}
     </AbsoluteFill>}
-    <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 46%, transparent 44%, rgba(16,9,5,.23) 100%)'}}/>
+    <AbsoluteFill style={{background: 'radial-gradient(ellipse at 50% 44%, transparent 50%, rgba(8,9,14,.22) 100%)', pointerEvents: 'none'}}/>
     {replaying && <AbsoluteFill style={{background: 'radial-gradient(ellipse, transparent 45%, rgba(0,0,0,.24))'}}/>}
-    <AbsoluteFill style={{backgroundImage: grain, backgroundPosition: `${frame * 31 % 128}px ${frame * 53 % 128}px`, opacity: .045}}/>
-    {kind === 'flash' && transition > 0 && <AbsoluteFill style={{background: 'white', opacity: transition * .29}}/>}
-    {showOverlays && !replaying && !(game && visible) && <Captions chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={captionFamily} brand={brand}
-      preferredY={game?.divider || height * (landscape ? .76 : .68)} scale={overlayScale * (layout === 'stack' ? .74 : 1)}
+    {kind === 'flash' && transition > 0 && <AbsoluteFill style={{background: 'white', opacity: transition * .24}}/>}
+    {showOverlays && !replaying && !(game && hookVisible) && <Captions
+      chunk={active} emoji={emojiWord} faces={captionObstacles} style={style} family={captionFamily}
+      brand={brand} safe={safe}
+      preferredY={game?.divider || safe.captionPreferredY}
+      scale={overlayScale * (layout === 'stack' ? .76 : 1)}
       isMarked={w => w.marked ?? keywords.has(normalize(w.text))}/>}
-    {visible && <div ref={card} style={{
-      position: 'absolute', top: hookY ?? 0, left: '50%', transform: 'translate(-50%, -50%)',
-      boxSizing: 'border-box', width: 'max-content', maxWidth: '80%', textAlign: 'center',
-      padding: `${(game ? 10 : 18) * overlayScale}px ${24 * overlayScale}px`, borderRadius: 22 * overlayScale,
-      backgroundColor: 'white', color: 'black', fontSize: (game ? 48 : 74) * overlayScale, lineHeight: 1.12,
-      overflowWrap: 'anywhere', visibility: hookY === undefined ? 'hidden' : 'visible', opacity: fade,
-    }}>{hook}</div>}
+    {showOverlays && <HookCard
+      hook={hook} hookStyle={hookStyle} hookHighlight={hookHighlight} captionStyle={style}
+      family={captionFamily} brand={brand} faces={faces} safe={safe}
+      divider={game?.divider ?? 0} gaming={Boolean(game)} overlayScale={overlayScale}
+      hookEnd={hookEnd} onBandChange={handleHookBand}/>}
   </AbsoluteFill>;
 }
 
 export function Clip(props: ClipProps) {
-  const {words, segments, musicSrc, emphasis} = props;
-  const {fps, durationInFrames} = useVideoConfig();
+  const {words, segments, musicSrc, emphasis, format = 'vertical'} = props;
+  const {fps, width, height, durationInFrames} = useVideoConfig();
   const frame = useCurrentFrame();
+  const safe = safeBounds(format, width, height, props.safeZone);
   const chunks = useMemo(() => chunkWords(words, props.cutFrames ?? [], fps), [words, props.cutFrames, fps]);
   const keywords = useMemo(() => new Set(emphasis.map(normalize)), [emphasis]);
   const speech = useMemo(() => props.speech ?? words.map((w): [number, number] => [w.start, w.end]), [props.speech, words]);
@@ -186,15 +257,16 @@ export function Clip(props: ClipProps) {
     .map(s => Math.ceil(s.start * fps - 1e-7)))], [segments, fps]);
   const marked = useMemo(() => words.filter(w => w.marked ?? keywords.has(normalize(w.text))), [words, keywords]);
   const events = useMemo(() => scheduleEffects(props, fps, marked, transitions), [props, fps, marked, transitions]);
-  const cues = useMemo(() => soundCues(fps, durationInFrames, props.hook, props.payoffSec,
+  const cues = useMemo(() => soundCues(fps, durationInFrames, props.hookStyle === 'off' ? '' : props.hook, props.payoffSec,
     events.filter(e => e.kind === 'flash' || e.kind === 'whip').map(e => e.frame),
     marked, chunks, props.hypeFrames, props.replayFrames),
-  [fps, durationInFrames, props.hook, props.payoffSec, events, marked, chunks, props.hypeFrames, props.replayFrames]);
+  [fps, durationInFrames, props.hook, props.hookStyle, props.payoffSec, events, marked, chunks, props.hypeFrames, props.replayFrames]);
   const visual = <Visuals {...props} chunks={chunks} keywords={keywords} events={events}/>;
   const loopStart = Math.max(0, durationInFrames - Math.round(.4 * fps));
+
   return <AbsoluteFill>
     {visual}
-    {durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
+    {props.loopFade && durationInFrames > 1 && frame >= loopStart && <AbsoluteFill style={{
       opacity: interpolate(frame, [loopStart, durationInFrames - 1], [0, 1], clamp),
     }}><Freeze frame={0}><Visuals {...props} chunks={chunks} keywords={keywords} events={events} showOverlays={false}/></Freeze></AbsoluteFill>}
     {props.videoSrc && <Audio src={staticFile(props.videoSrc)}/>}
@@ -202,16 +274,22 @@ export function Clip(props: ClipProps) {
       <Audio src={staticFile(`sfx/${cue.name}.wav`)} volume={cue.volume}/>
     </Sequence>)}
     {musicSrc && <Audio src={staticFile(musicSrc)} loop loopVolumeCurveBehavior="extend"
-      volume={f => musicGain(f, fps, durationInFrames, speech)}/>}
-    {props.brand?.logoSrc && <Img src={props.brand.logoSrc} style={{position: 'absolute', right: '3%', top: '3%',
-      width: '11%', height: '8%', objectPosition: 'right top', objectFit: 'contain', opacity: .7}}/>}
+      volume={f => musicGain(f, fps, durationInFrames, speech, props.audioEnvelope)}/>}
+    {props.brand?.logoSrc && <Img src={props.brand.logoSrc} style={{
+      position: 'absolute', right: '5%', top: format === 'vertical' ? safe.top * 0.42 : '4%',
+      width: '11%', height: '6%', objectPosition: 'right top', objectFit: 'contain', opacity: .75,
+    }}/>}
     {props.brand?.handle && frame >= durationInFrames - fps * 1.5 && <div style={{
-      position: 'absolute', bottom: '8%', alignSelf: 'center', maxWidth: '90%', overflowWrap: 'anywhere',
-      background: '#15151bea', color: props.brand.primary, borderBottom: `4px solid ${props.brand.accent}`,
-      fontFamily: `"${props.brand.font}", ${family}`, fontSize: '2.8em', fontWeight: 900, padding: '.3em .8em', borderRadius: '.4em',
+      position: 'absolute', bottom: `${safe.handleBottomPct}%`, alignSelf: 'center', maxWidth: '84%',
+      overflowWrap: 'anywhere', background: 'rgba(14,15,22,0.88)', color: props.brand.primary,
+      borderBottom: `4px solid ${props.brand.accent}`, boxShadow: '0 10px 28px rgba(0,0,0,0.45)',
+      fontFamily: `"${props.brand.font}", ${family}`, fontSize: '2.6em', fontWeight: 900,
+      padding: '.32em .85em', borderRadius: '.45em',
     }}>{props.brand.handle}</div>}
-    <div style={{position: 'absolute', bottom: 0, left: 0, height: 4, opacity: .65,
-      background: props.brand?.accent ?? 'linear-gradient(90deg, #ffce32, #ff825d, #ff68a7)',
-      width: `${100 * (frame + 1) / durationInFrames}%`}}/>
+    <div style={{
+      position: 'absolute', top: 0, left: 0, height: 4, opacity: .75,
+      background: props.brand?.accent ?? 'linear-gradient(90deg, #ffd43b, #ff825d, #ff68a7)',
+      width: `${100 * (frame + 1) / durationInFrames}%`,
+    }}/>
   </AbsoluteFill>;
 }

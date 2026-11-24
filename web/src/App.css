@@ -39,11 +39,20 @@ legend { margin-bottom: .55rem; }
 .chip small { font-size: .75rem; opacity: .85; border-left: 1px solid currentColor; padding-left: .4rem; }
 .preview-chip { border-radius: .8rem; display: flex; flex-wrap: wrap; justify-content: center; gap: .3rem; padding: .6rem; flex: 1; max-width: 10rem; }
 .sample { display: block; width: 100%; text-align: center; background: #101010; color: white; padding: .75rem .1rem; margin-bottom: .1rem; border-radius: .4rem; }
-.sample.bold { font-weight: 900; text-transform: uppercase; font-style: italic; }
-.sample.bold b { background: var(--accent); color: #171710; padding: 0 .15em; border-radius: .15em; }
-.sample.clean { font-weight: 450; }
-.sample.clean b { font-weight: 550; background: #f6f5f0; color: #171717; padding: 0 .15em; border-radius: .15em; }
-.sample.neon { font-weight: 750; color: var(--accent); text-shadow: 0 0 6px #ffe600b0; }
+.sample.bold { font-weight: 900; text-transform: uppercase; letter-spacing: .01em; text-shadow: 0 2px 0 #000; }
+.sample.bold b { color: var(--accent); text-shadow: 0 0 8px #ffe60080, 0 2px 0 #000; }
+.sample.clean { font-weight: 600; letter-spacing: -.01em; }
+.sample.clean b { font-family: Didot, Baskerville, Georgia, serif; font-style: italic; font-weight: 700; color: #ffe082; }
+.sample.pill { font-weight: 700; background: #171923; border: 1px solid #ffffff1c; }
+.sample.pill b { background: var(--accent); color: #121318; padding: 0 .22em; border-radius: .2em; }
+.sample.kinetic { font-family: "DIN Condensed", "Avenir Next Condensed", Impact, sans-serif; font-weight: 900; text-transform: uppercase; font-size: 1.05em; letter-spacing: .03em; }
+.sample.kinetic b { background: #ffce32; color: #14120a; padding: 0 .18em; border-radius: .14em; display: inline-block; transform: rotate(-2deg); }
+.sample.neon { font-weight: 850; text-transform: uppercase; color: #ffffff; text-shadow: 0 0 8px #bc65ffaa; }
+.sample.neon b { color: #5afae4; text-shadow: 0 0 10px #5afae4cc; }
+.music-upload { display: inline-flex; align-items: center; gap: .35rem; background: #262626; color: #e8e8e2; border: 1px dashed #55554f; border-radius: 99px; padding: .34rem .78rem; font-size: .82rem; font-weight: 600; cursor: pointer; }
+.music-upload:hover { border-color: var(--accent); color: var(--accent); }
+.chip .chip-remove { background: transparent; border: 0; color: inherit; opacity: .7; font-size: .95rem; line-height: 1; padding: 0 .1rem; cursor: pointer; }
+.chip .chip-remove:hover { opacity: 1; }
 .primary { background: var(--accent); color: #151500; padding: .85rem 1.8rem; border-radius: 99px; font-size: 1.1rem; font-weight: 750; }
 .history { border: 1px solid var(--line); border-radius: 1.2rem; background: #171717; overflow: hidden; }
 .history-head { display: flex; align-items: center; justify-content: space-between; padding: 1.15rem 1.35rem; }
@@ -411,3 +420,17 @@ html { scroll-behavior: smooth; }
 .sidebar { position: static; max-height: none; overflow: visible; }
 .history ul { max-height: none; overflow: visible; }
 .show-all { display: block; margin: .25rem auto 1rem; }
+
+/* Preview / HD badges & one-click HD upgrade controls */
+.quality-badge { position: absolute; bottom: .5rem; left: .5rem; padding: .14rem .48rem; border-radius: 99px; font-size: .7rem; font-weight: 700; letter-spacing: .02em; pointer-events: none; }
+.quality-badge.draft { background: rgba(255, 212, 59, 0.92); color: #121210; }
+.quality-badge.hd { background: rgba(16, 18, 22, 0.82); color: #86efac; border: 1px solid rgba(134, 239, 172, 0.35); }
+.clip-meta-row { display: flex; align-items: center; justify-content: space-between; gap: .4rem; margin-top: .25rem; }
+.clip-meta-row p { margin: 0; }
+.upgrade-chip { background: var(--accent); color: #12120a; border: 0; border-radius: 99px; padding: .18rem .58rem; font-size: .74rem; font-weight: 800; cursor: pointer; white-space: nowrap; }
+.upgrade-chip:hover { filter: brightness(1.06); }
+.upgrade-chip:disabled { opacity: .5; cursor: default; }
+.lightbox-actions .upgrade-btn { background: var(--accent); color: #12120a; font-weight: 750; border: 0; }
+.quality-toggle { display: inline-flex; background: #1e1e1e; border-radius: 99px; padding: .2rem; gap: .18rem; }
+.quality-toggle button { background: transparent; color: #d0d0ca; border: 0; border-radius: 99px; padding: .34rem .75rem; font-size: .82rem; font-weight: 600; cursor: pointer; }
+.quality-toggle button.chosen { background: var(--accent); color: #12120a; font-weight: 750; }

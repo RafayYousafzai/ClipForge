@@ -1,12 +1,15 @@
 """Manual edits use source seconds and indices into the selection's cached transcript."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .edit import FPS
 from .music import Effects
+
+CaptionStyle = Literal["bold", "clean", "pill", "kinetic", "neon"]
+HookStyle = Literal["auto", "editorial", "glass", "pill", "off"]
 
 
 class EditFields(BaseModel):
@@ -23,6 +26,8 @@ class EditOptions(EditFields):
     captions: bool
     music: bool
     effects: Effects
+    style: CaptionStyle | None = None
+    hook_style: HookStyle | None = None
 
 
 class ClipEdit(EditFields):
@@ -69,8 +74,13 @@ def editor_draft(original: dict, hook: str, duration: float, words: list[dict],
             transcript.append({"start": word["start"], "end": word["end"], "i": i,
                                "text": change.get("text") or labels.get(str(i), word["text"]),
                                "hidden": change.get("hidden", hidden)})
-    options = previous.get("options") or {"captions": True, "effects": render.get("effects", "balanced"),
-                                          "music": render.get("music", "off") != "off"}
+    options = previous.get("options") or {
+        "captions": True,
+        "effects": render.get("effects", "balanced"),
+        "music": render.get("music", "off") != "off",
+        "style": render.get("style", "bold"),
+        "hook_style": render.get("hook_style", "auto"),
+    }
     return {"start": start, "end": end, "originalStart": original["start"], "originalEnd": original["end"],
             "min": lo, "max": hi, "hook": hook, "words": transcript, "options": options}
 

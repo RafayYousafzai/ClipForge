@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 
 type Word = { i: number; start: number; end: number; text: string; hidden: boolean }
-type Options = { captions: boolean; music: boolean; effects: 'calm' | 'balanced' | 'hype' }
+type Options = {
+  captions: boolean; music: boolean; effects: 'calm' | 'balanced' | 'hype'
+  style?: 'bold' | 'clean' | 'pill' | 'kinetic' | 'neon'
+  hook_style?: 'auto' | 'editorial' | 'glass' | 'pill' | 'off'
+}
 type Draft = { start: number; end: number; originalStart: number; originalEnd: number; min: number; max: number
   hook: string; words: Word[]; options: Options }
 type Edge = 'start' | 'end'
@@ -150,6 +154,16 @@ export function ClipEditor({ jobId, index, variant, saved, back }: {
         {(['captions', 'music'] as const).map(key => <label key={key}><input type="checkbox" checked={draft.options[key]}
           onChange={e => setDraft({ ...draft, options: { ...draft.options, [key]: e.target.checked } })} />
           {key === 'music' ? 'Music' : 'Captions'}</label>)}
+        <label>Style <select value={draft.options.style ?? 'bold'} onChange={e => setDraft({ ...draft,
+          options: { ...draft.options, style: e.target.value as Options['style'] } })}>
+          <option value="bold">Viral Bold</option><option value="clean">Editorial</option>
+          <option value="pill">Soft Pill</option><option value="kinetic">Kinetic</option><option value="neon">Neon</option>
+        </select></label>
+        <label>Hook <select value={draft.options.hook_style ?? 'auto'} onChange={e => setDraft({ ...draft,
+          options: { ...draft.options, hook_style: e.target.value as Options['hook_style'] } })}>
+          <option value="auto">Auto</option><option value="editorial">Editorial</option>
+          <option value="glass">Glass</option><option value="pill">Pill</option><option value="off">Off</option>
+        </select></label>
         <label>Effects <select value={draft.options.effects} onChange={e => setDraft({ ...draft,
           options: { ...draft.options, effects: e.target.value as Options['effects'] } })}>
           <option value="calm">Calm</option><option value="balanced">Balanced</option><option value="hype">Hype</option>

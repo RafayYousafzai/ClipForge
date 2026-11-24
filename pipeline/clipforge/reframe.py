@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from itertools import groupby
@@ -18,6 +19,28 @@ if TYPE_CHECKING:
 MODEL = Path(__file__).resolve().parents[1] / "models/face_landmarker.task"
 YUNET = MODEL.with_name("face_detection_yunet_2023mar.onnx")
 HZ = 10
+MAX_DETECT_WIDTH = 960
+_TLS = threading.local()
+
+
+def _models() -> tuple[cv2.FaceDetectorYN, FaceLandmarker]:
+    import mediapipe as mp
+
+    detector = getattr(_TLS, "detector", None)
+    landmarker = getattr(_TLS, "landmarker", None)
+    if detector is None:
+        detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.6)
+        _TLS.detector = detector
+    if landmarker is None:
+        vision = mp.tasks.vision
+        options = vision.FaceLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL)),
+            running_mode=vision.RunningMode.IMAGE, num_faces=1,
+            output_face_blendshapes=True,
+        )
+        landmarker = vision.FaceLandmarker.create_from_options(options)
+        _TLS.landmarker = landmarker
+    return detector, landmarker
 
 
 @dataclass(frozen=True)
@@ -28,6 +51,49 @@ class Face:
     height: float
     mouth: float | None
     motion: float = 0.
+    has_landmarks: bool = True
+    expression: float = 0.
+
+
+MIN_FACE_HEIGHT = 0.06
+MIN_FACE_WIDTH = 0.032
+
+
+def filter_static_avatars(frames: list[dict[int, Face]]) -> list[dict[int, Face]]:
+    """Drop tiny static UI/sidebar avatars (e.g. Discord icons) that hijack 9:16 crops."""
+    history: dict[int, list[Face]] = defaultdict(list)
+    for frame in frames:
+        for identity, face in frame.items():
+            history[identity].append(face)
+    rejected: set[int] = set()
+    for identity, samples in history.items():
+        avg_x = sum(f.x for f in samples) / len(samples)
+        avg_area = sum(f.width * f.height for f in samples) / len(samples)
+        pos_span = (max(f.x for f in samples) - min(f.x for f in samples)
+                    + max(f.y for f in samples) - min(f.y for f in samples))
+        mouths = [f.mouth for f in samples if f.mouth is not None]
+        mouth_span = (max(mouths) - min(mouths)) if len(mouths) >= 2 else 0.0
+        max_motion = max(f.motion for f in samples)
+        landmark_ratio = sum(f.has_landmarks for f in samples) / len(samples)
+        in_sidebar = avg_x < 0.12 or avg_x > 0.88
+        # Small edge/sidebar avatars that never move or lack real face landmarks are UI chrome.
+        if in_sidebar and avg_area < 0.015 and (landmark_ratio < 0.3 or (pos_span < 0.012 and mouth_span < 0.012 and max_motion < 0.012)):
+            rejected.add(identity)
+        elif avg_area < 0.008 and landmark_ratio < 0.2 and pos_span < 0.008 and max_motion < 0.01:
+            rejected.add(identity)
+    if not rejected:
+        return frames
+    return [{k: v for k, v in frame.items() if k not in rejected} for frame in frames]
+
+
+def detect_scene_cuts(histograms: list[np.ndarray]) -> set[int]:
+    """Return tick indices where a genuine camera cut occurs based on HSV color histogram drop."""
+    cuts: set[int] = set()
+    for i in range(1, len(histograms)):
+        corr = cv2.compareHist(histograms[i - 1], histograms[i], cv2.HISTCMP_CORREL)
+        if corr < 0.62:
+            cuts.add(i)
+    return cuts
 
 
 class Tracker:
@@ -158,9 +224,16 @@ def plan_shots(frames: list[dict[int, Face]], votes: list[int | None], energy: n
             if not len(baseline) or energy[i] < max(.008, 1.6 * np.median(baseline)):
                 continue
             speaker = next((s for s in reversed(speakers[max(0, i - 5):i + 1]) if s is not None), None)
-            if speaker not in frames[i] or len(frames[i]) != 2:
+            if speaker not in frames[i] or len(frames[i]) < 2:
                 continue
-            listener, = frames[i].keys() - {speaker}
+            candidates = list(frames[i].keys() - {speaker})
+            def react_rank(cid: int) -> tuple[float, float, int]:
+                expr = frames[i][cid].expression
+                prev_expr = frames[max(0, i - 3)].get(cid)
+                delta = expr - (prev_expr.expression if prev_expr else 0.0)
+                center_dist = abs(frames[i][cid].x - 0.5)
+                return (-max(expr, delta), center_dist, cid)
+            listener = min(candidates, key=react_rank)
             end = i
             while (end < min(i + 9, len(shots) - 1) and listener in frames[end]
                    and speakers[end] in (None, speaker)):
@@ -206,27 +279,47 @@ def measure_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN, landmarker: F
     if frame.shape[0] < 720:
         frame = cv2.resize(frame, None, fx=2, fy=2)
     h, w = frame.shape[:2]
-    detector.setInputSize((w, h))
-    _, detections = detector.detect(frame)
+    if w > MAX_DETECT_WIDTH:
+        det_w = MAX_DETECT_WIDTH
+        det_h = max(1, round(h * det_w / w))
+        det_frame = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        sx, sy = w / det_w, h / det_h
+    else:
+        det_frame = frame
+        det_w, det_h = w, h
+        sx = sy = 1.0
+    detector.setInputSize((det_w, det_h))
+    _, detections = detector.detect(det_frame)
     faces = []
     patches = []
     for row in detections if detections is not None else ():
-        left, top, width, height = map(float, row[:4])
+        left, top, width, height = float(row[0]) * sx, float(row[1]) * sy, float(row[2]) * sx, float(row[3]) * sy
         x, y = left + width / 2, top + height / 2
         if width <= 0 or height <= 0 or not (0 <= x <= w and 0 <= y <= h):
             continue
+        nw, nh = width / w, height / h
+        aspect = width / height
+        if nh < MIN_FACE_HEIGHT or nw < MIN_FACE_WIDTH or not (0.45 <= aspect <= 2.2):
+            continue
         crop = crop_region(frame, x, y, 1.1 * width, 1.1 * height)
         rgb = cv2.cvtColor(cv2.resize(crop, (256, 256)), cv2.COLOR_BGR2RGB)
-        landmarks = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)).face_landmarks
+        detected = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+        landmarks = detected.face_landmarks
         gap = None
         if landmarks:
             a, b = landmarks[0][13:15]
             gap = math.hypot((a.x - b.x) * crop.shape[1], (a.y - b.y) * crop.shape[0]) / height
-        mx, my, nx, ny = row[10:14]
+        expression = 0.0
+        blendshapes = getattr(detected, "face_blendshapes", None)
+        if isinstance(blendshapes, list) and blendshapes:
+            scores = {b.category_name: b.score for b in blendshapes[0]}
+            smile = 0.5 * (scores.get("mouthSmileLeft", 0.0) + scores.get("mouthSmileRight", 0.0))
+            expression = float(min(1.0, smile + 0.65 * scores.get("jawOpen", 0.0) + 0.5 * scores.get("browInnerUp", 0.0)))
+        mx, my, nx, ny = float(row[10]) * sx, float(row[11]) * sy, float(row[12]) * sx, float(row[13]) * sy
         patch = crop_region(frame, (mx + nx) / 2, (my + ny) / 2,
                             max(abs(nx - mx) * .75, width * .12), height * .12)
         patches.append(cv2.cvtColor(cv2.resize(patch, (32, 16)), cv2.COLOR_BGR2GRAY) if patch.size else None)
-        faces.append(Face(x / w, y / h, width / w, height / h, gap))
+        faces.append(Face(x / w, y / h, nw, nh, gap, has_landmarks=bool(landmarks), expression=expression))
     tracked = tracker.update(tick, faces)
     current = {}
     for identity, patch in zip(tracked, patches, strict=True):
@@ -242,33 +335,34 @@ def measure_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN, landmarker: F
 
 def track(path: Path, words: list[dict], reactions: list[float], duration: float,
           debug: Path | None = None, *, single_subject: bool = False) -> dict:
-    import mediapipe as mp
-
-    vision = mp.tasks.vision
-    options = vision.FaceLandmarkerOptions(base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL)),
-                                           running_mode=vision.RunningMode.IMAGE, num_faces=1)
+    detector, landmarker = _models()
     cap = cv2.VideoCapture(str(path))
-    detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.6)
     mouth_patches: dict[int, np.ndarray] = {}
     tracker = Tracker()
     frames: list[dict[int, Face]] = []
+    histograms: list[np.ndarray] = []
     indices = []
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not fps:
             raise ValueError(f"Cannot read {path}")
-        with vision.FaceLandmarker.create_from_options(options) as landmarker:
-            index = 0
-            while cap.grab():
-                if index == round(len(frames) * fps / HZ):
-                    ok, bgr = cap.retrieve()
-                    if not ok:
-                        raise ValueError(f"Cannot decode frame {index}")
-                    h, w = bgr.shape[:2]
-                    frames.append(measure_faces(bgr, detector, landmarker, tracker, len(frames), mouth_patches))
-                    indices.append(index)
-                index += 1
+        index = 0
+        while cap.grab():
+            if index == round(len(frames) * fps / HZ):
+                ok, bgr = cap.retrieve()
+                if not ok:
+                    raise ValueError(f"Cannot decode frame {index}")
+                h, w = bgr.shape[:2]
+                hsv = cv2.cvtColor(cv2.resize(bgr, (96, 54), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2HSV)
+                hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                cv2.normalize(hist, hist)
+                histograms.append(hist)
+                frames.append(measure_faces(bgr, detector, landmarker, tracker, len(frames), mouth_patches))
+                indices.append(index)
+            index += 1
 
+        frames = filter_static_avatars(frames)
+        scene_cuts = detect_scene_cuts(histograms)
         energy = rms(path)
         shots, speakers = plan_shots(frames, winners(frames, energy, words), energy, reactions)
         if single_subject:
@@ -282,6 +376,7 @@ def track(path: Path, words: list[dict], reactions: list[float], duration: float
             focus = shots[first][0]
             opening = (focus,)
             props["hookFrame"] = indices[first]
+            props["hookSec"] = round(indices[first] / fps, 4)
         if debug:
             debug.mkdir(parents=True, exist_ok=True)
             for stale in debug.glob(f"{path.stem}-*.png"):
@@ -309,7 +404,10 @@ def track(path: Path, words: list[dict], reactions: list[float], duration: float
             points = []
             for i in range(start, end):
                 last_positions.update(frames[i])
-                point = {"t": i / HZ}
+                point: dict = {"t": i / HZ}
+                is_cut = i in scene_cuts and i > start
+                if is_cut:
+                    point["cut"] = True
                 for identity, prefix in zip(shot, ("crop",) if len(shot) == 1 else ("top", "bottom")):
                     face = last_positions.get(identity) if identity is not None else None
                     if face:
@@ -318,7 +416,15 @@ def track(path: Path, words: list[dict], reactions: list[float], duration: float
                         key = prefix + axis.upper()
                         target = getattr(face, axis) if face else .5
                         previous = points[-1][key] if points else target
-                        value = target if abs(target - previous) > .035 else previous + .4 * (target - previous)
+                        if is_cut or not points:
+                            value = target
+                        else:
+                            delta = target - previous
+                            if abs(delta) < .032:
+                                value = previous
+                            else:
+                                step = max(-.045, min(.045, .24 * delta))
+                                value = previous + step
                         point[key] = round(value, 5)
                 points.append(point)
             if shot:

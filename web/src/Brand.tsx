@@ -90,7 +90,7 @@ export function BrandPage() {
       </select></label>
       <label className="brand-field">Name<input className="instructions" required maxLength={60} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })}/></label>
       <label className="brand-field">Caption font<select value={form.font} onChange={e => setForm({ ...form, font: e.target.value })}>
-        {['Montserrat', 'Arial', 'Georgia', 'Verdana'].map(f => <option key={f}>{f}</option>)}
+        {['Montserrat', 'Avenir Next', 'DIN Condensed', 'Futura', 'Didot', 'Baskerville', 'Helvetica Neue', 'Arial', 'Georgia', 'Verdana'].map(f => <option key={f}>{f}</option>)}
       </select></label>
       <div className="chips">{(['primary', 'accent'] as const).map(key => <label className="chip" key={key}>
         <input className="swatch" type="color" value={form[key]} onChange={e => setForm({ ...form, [key]: e.target.value })}/>

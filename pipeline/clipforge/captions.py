@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 import unicodedata
 from pathlib import Path
 
@@ -117,6 +118,118 @@ def reliable_captions(words: list[dict], cuts: list[int]) -> tuple[list[dict], s
     decision = "on" if enabled else "off"
     message = f"Captions {decision} (speech coverage {coverage:.0%}, mean probability {confidence})"
     return (kept if enabled else []), message
+
+
+def normalize_words(words: list[dict]) -> list[dict]:
+    """Merge split hyphen/apostrophe subwords and cap anomalously stretched silent tails."""
+    if not words:
+        return []
+    merged: list[dict] = []
+    for raw in words:
+        w = raw.copy()
+        text = w["text"]
+        if merged and (text.startswith(("-", "’", "'")) or (merged[-1]["text"].endswith("-") and len(merged[-1]["text"]) <= 3)):
+            prev = merged[-1]
+            if w["start"] - prev["end"] <= 0.15:
+                joiner = "" if text.startswith(("-", "’", "'")) or prev["text"].endswith("-") else " "
+                prev["text"] = prev["text"] + joiner + text
+                prev["end"] = max(prev["end"], w["end"])
+                if prev.get("probability") is not None and w.get("probability") is not None:
+                    prev["probability"] = min(prev["probability"], w["probability"])
+                continue
+        merged.append(w)
+
+    # Trim Whisper word-alignment tails that stretch a short word (e.g. "a") across a long pause.
+    for i, w in enumerate(merged):
+        dur = w["end"] - w["start"]
+        chars = max(1, len(token(w["text"])))
+        max_natural = max(0.45, 0.12 * chars)
+        next_start = merged[i + 1]["start"] if i + 1 < len(merged) else w["end"]
+        if dur > max_natural and chars <= 4 and (i + 1 == len(merged) or next_start - w["end"] <= 0.12):
+            # Pull start forward when Whisper stretched across leading silence before the next word.
+            if i > 0 and w["start"] - merged[i - 1]["end"] <= 0.08 and dur > 0.7:
+                w["end"] = round(w["start"] + max_natural, 6)
+            elif dur > 0.75:
+                w["start"] = round(w["end"] - max_natural, 6)
+    return merged
+
+
+def apply_emphasis(source_words: list[dict], display_words: list[dict], emphasis: list[str]) -> None:
+    """Mark single-word and multi-word emphasis phrases against both source and display tokens."""
+    if not display_words:
+        return
+    src_tokens = [token(w["text"]) for w in source_words]
+    disp_tokens = [token(w["text"]) for w in display_words]
+    single: set[str] = set()
+    phrases: list[list[str]] = []
+    for raw in emphasis:
+        parts = [token(part) for part in raw.split() if token(part)]
+        if len(parts) == 1:
+            single.add(parts[0])
+        elif len(parts) > 1:
+            phrases.append(parts)
+            # Also allow matching the key content words (>= 4 chars) if translated/rephrased slightly.
+            for part in parts:
+                if len(part) >= 5:
+                    single.add(part)
+
+    marked = [False] * len(display_words)
+    for i in range(len(display_words)):
+        if (i < len(src_tokens) and src_tokens[i] in single) or disp_tokens[i] in single:
+            marked[i] = True
+    for phrase in phrases:
+        width = len(phrase)
+        for seq in (src_tokens, disp_tokens):
+            for i in range(0, len(seq) - width + 1):
+                if seq[i:i + width] == phrase:
+                    for j in range(i, min(i + width, len(marked))):
+                        marked[j] = True
+    for word, is_marked in zip(display_words, marked, strict=True):
+        word["marked"] = is_marked
+
+
+def proofread_captions(words: list[dict], context: dict, cache: Path) -> list[dict]:
+    """Lightweight cached Haiku caption cleanup preserving exact 1:1 word count & timestamps."""
+    if not words:
+        return words
+    texts = [w["text"] for w in words]
+    title = str(context.get("title", ""))[:80]
+    hook = str(context.get("hook", ""))[:120]
+    key = hashlib.sha256(json.dumps(["proofread-v1", title, hook, texts]).encode()).hexdigest()[:16]
+    path = cache / f"proofread-{key}.json"
+    if path.exists():
+        labels = json.loads(path.read_text())
+    else:
+        schema = {"type": "object", "required": ["labels"], "properties": {
+            "labels": {"type": "array", "minItems": len(words), "maxItems": len(words),
+                       "items": {"type": "string"}}}}
+        prompt = (
+            "Proofread these timed video caption tokens for a short-form Reel/TikTok. "
+            "Fix obvious Whisper transcription errors, proper nouns, slang, Hinglish spelling, and punctuation/casing. "
+            "Do NOT add, remove, split, or reorder words: return the EXACT same number of strings in the exact same order. "
+            f"Clip title: {title!r}. Hook: {hook!r}. Tokens: " + json.dumps(texts, ensure_ascii=False)
+        )
+        try:
+            labels = ask_claude(prompt, schema, "haiku", timeout=90).get("labels")
+        except Exception:
+            return words
+    if (not isinstance(labels, list) or len(labels) != len(words)
+            or not all(isinstance(t, str) and t.strip() for t in labels)):
+        return words
+    if not path.exists():
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(labels, ensure_ascii=False))
+        pending.replace(path)
+    return [{**w, "text": label.strip()} for w, label in zip(words, labels, strict=True)]
+
+
+def proofread_many(items: list[tuple[list[dict], dict]], cache: Path) -> list[list[dict]]:
+    """Proofread multiple clips' captions concurrently to avoid sequential per-clip API stalls."""
+    if len(items) <= 1:
+        return [proofread_captions(words, ctx, cache) for words, ctx in items]
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        futures = [pool.submit(proofread_captions, words, ctx, cache) for words, ctx in items]
+        return [f.result() for f in futures]
 
 
 def localize(words: list[dict], mode: str, cache: Path) -> list[dict]:

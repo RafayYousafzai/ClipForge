@@ -118,3 +118,33 @@ class SmarterPicksTest(unittest.TestCase):
         self.assertEqual([w["text"] for w in captions], ["payoff", "hook", "payoff"])
         self.assertEqual([(w["start"], w["end"]) for w in captions[:2]], [(0, 2), (2, 3)])
         self.assertAlmostEqual(captions[-1]["start"], 100 / 30, places=5)
+
+    @patch("clipforge.select_clips.ask_claude")
+    def test_batched_review_caches_individually_and_falls_back(self, ask: Mock) -> None:
+        picks = [{"title": f"clip{i}", "start": i * 30.0 + 10.0, "end": i * 30.0 + 25.0} for i in range(10)]
+
+        def respond(prompt: str, schema: dict, model: str, *, timeout: int) -> dict:
+            if "reviews" in schema["properties"]:
+                if "clip5" in prompt:
+                    raise RuntimeError("transient batch failure")
+                return {"reviews": [
+                    {"id": j, "start": picks[j]["start"] + 1.0, "end": picks[j]["end"] - 1.0,
+                     "keep": j != 2, "boundary_reason": f"batch {j}"}
+                    for j in range(5)
+                ]}
+            idx = next(i for i, p in enumerate(picks) if p["title"] in prompt)
+            return {"start": picks[idx]["start"] + 2.0, "end": picks[idx]["end"] - 1.0,
+                    "keep": True, "boundary_reason": f"fallback {idx}"}
+
+        ask.side_effect = respond
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            result = review_clips(picks, [], [], "sonnet", False, 10, 30, cache=cache)
+            self.assertEqual(len(result), 9)
+            self.assertEqual(result[0]["start"], 11.0)
+            self.assertEqual(result[4]["start"], picks[5]["start"] + 2.0)
+            # Second call is 100% satisfied from per-candidate disk cache.
+            ask.reset_mock()
+            cached = review_clips(picks, [], [], "sonnet", False, 10, 30, cache=cache)
+            ask.assert_not_called()
+            self.assertEqual(cached, result)

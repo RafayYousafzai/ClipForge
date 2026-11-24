@@ -3,20 +3,24 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import brands, facecam, hype, media, moments, music, preferences, reframe, signals, transcribe, voice
-from .captions import assess_words, localize, reliable_captions
+from .captions import (apply_emphasis, assess_words, localize, normalize_words,
+                       proofread_captions, proofread_many, reliable_captions)
 from .clip_editor import caption_overrides, words_path
-from .edit import FPS, REPLAY_SPEED, edit_words, insert_replay, token
+from .edit import FPS, HINGLISH_FILLERS, REPLAY_SPEED, edit_words, insert_replay, token
 from .moments import VIBES, json_default, save_json
 from .ops import file_id, slug, workspace_lock
 from .select_clips import build_moment_map, prepare_clips, review_clips, select_clips
@@ -36,15 +40,17 @@ class Progress:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.pct = 0
+        self._lock = threading.Lock()
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("")
 
     def emit(self, stage: str, pct: int, message: str, **details: object) -> None:
-        self.pct = pct
-        if self.path:
-            with self.path.open("a") as stream:
-                stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}, default=json_default) + "\n")
+        with self._lock:
+            self.pct = pct
+            if self.path:
+                with self.path.open("a") as stream:
+                    stream.write(json.dumps({"stage": stage, "pct": pct, "message": message, "at": time.time(), **details}, default=json_default) + "\n")
 
 
 def byte_size(value: int) -> str:
@@ -93,7 +99,8 @@ def download(url: str, progress: Progress | None = None) -> Path:
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             command = [
                 sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--playlist-items", "1",
-                "-f", "bv[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv[height<=1080]+ba/b[height<=1080]",
+                "--concurrent-fragments", "8",
+                "-f", "bv[height<=2160][ext=mp4]+ba[ext=m4a]/b[height<=2160][ext=mp4]/bv[height<=2160]+ba/b[height<=2160]",
                 "--embed-metadata", "--merge-output-format", "mp4", "--remux-video", "mp4",
                 "-o", str(Path(tmp) / "source.%(ext)s"),
             ]
@@ -139,15 +146,26 @@ def main() -> None:
     ap.add_argument("--debug-frames", action="store_true", help="write annotated layout previews")
     ap.add_argument("--cold-open", action="store_true", help="preview a strong payoff before the story")
     ap.add_argument("--no-jumpcuts", action="store_true")
-    ap.add_argument("--style", choices=["bold", "clean", "neon"], default="bold")
+    ap.add_argument("--style", choices=["bold", "clean", "pill", "kinetic", "neon"], default="bold")
+    ap.add_argument("--hook-style", choices=["auto", "editorial", "glass", "pill", "off"], default="auto")
+    ap.add_argument("--quality", choices=["hd", "draft"], default="hd",
+                    help="hd (1080p production master) or draft (fast 540p preview)")
+    ap.add_argument("--fps", choices=["auto", "30", "60"], default="auto")
+    ap.add_argument("--color-grade", choices=["natural", "punch", "cinema", "none"], default="natural")
+    ap.add_argument("--emojis", action=argparse.BooleanOptionalAction, default=None,
+                    help="show floating emoji accents (defaults by caption style)")
+    ap.add_argument("--loop-fade", action="store_true", help="fade the final 0.4s visually into frame 0")
+    ap.add_argument("--proofread", action=argparse.BooleanOptionalAction, default=True,
+                    help="proofread clip captions with Claude Haiku before rendering")
     ap.add_argument("--speaker-colors", action=argparse.BooleanOptionalAction, default=True,
                     help="tint the active caption by speaker in bold and neon styles")
-    ap.add_argument("--music", default="auto", help="auto, off, hype, funny, emotional, chill, or a local audio file")
+    ap.add_argument("--music", default="auto", help="auto, off, hype, funny, emotional, chill, custom:<name>, or a local audio file")
     ap.add_argument("--effects", choices=("calm", "balanced", "hype"), default="balanced")
     ap.add_argument("--brand", default="default", help="brand template ID, default, or none")
     ap.add_argument("--brand-json", help=argparse.SUPPRESS)
     ap.add_argument("--instructions", default="")
-    ap.add_argument("--model", help="selection model (default: opus for analysis, sonnet for --more)")
+    ap.add_argument("--fast", action="store_true", help="use Sonnet instead of Opus for faster clip selection")
+    ap.add_argument("--model", help="selection model (default: opus for analysis, sonnet for --more/--fast)")
     ap.add_argument("--editor-model", default="sonnet", help="Claude model alias for polishing moments")
     phase = ap.add_mutually_exclusive_group()
     phase.add_argument("--only", metavar="I,J,K", help="render these one-based ranks from cached clips.json")
@@ -159,7 +177,7 @@ def main() -> None:
     ap.add_argument("--vibes", default="", help="comma-separated vibes for --more")
     ap.add_argument("--request-id", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    args.model = args.model or ("sonnet" if args.more else "opus")
+    args.model = args.model or ("sonnet" if (args.more or args.fast) else "opus")
 
     progress = Progress(args.progress_file)
     try:
@@ -175,7 +193,7 @@ def run(args: argparse.Namespace, progress: Progress) -> None:
     if args.num_clips != "auto" and not re.fullmatch(r"[1-9][0-9]*", args.num_clips):
         raise ValueError("-n must be auto or a positive integer")
     count = None if args.num_clips == "auto" else int(args.num_clips)
-    if args.music not in ("auto", "off", *music.MOODS) and not Path(args.music).is_file():
+    if not music.valid_music_choice(MUSIC_DIR, args.music):
         raise ValueError(f"Music file does not exist: {args.music}")
     if not 0 < args.min <= args.max:
         raise ValueError("Require 0 < --min <= --max")
@@ -399,7 +417,7 @@ def analyze(args: argparse.Namespace, progress: Progress, src: Path, work: Path,
             log(f"Audience audio unavailable ({exc}).")
             reactions = []
         progress.emit("select", 31, "Measuring highlight signals")
-        data = hype.analyze(src, audio, words, info["duration"], chat, hype_file)
+        data = hype.analyze(src, audio, words, info["duration"], chat, hype_file, gaming=gaming)
         laugh_count = len(reactions)
         message = "Finding standout moments" if reactions else "No live audience detected"
         log(message)
@@ -604,10 +622,17 @@ def render_movie(command: list[str], on_progress: Callable[[int], None]) -> None
                 print(line, end="", flush=True)
         if proc.wait():
             raise subprocess.CalledProcessError(proc.returncode, command)
+    if len(command) >= 5:
+        rendered = Path(command[4])
+        if rendered.is_file() and rendered.stat().st_size > 1024:
+            mastered = rendered.with_name(rendered.stem + ".master.mp4")
+            media.finalize_master(rendered, mastered)
+            mastered.replace(rendered)
 
 
 def layout_props(path: Path, info: dict, duration: float, words: list[dict], reactions: list[float],
-                 content: str, output_format: str, cache: Path, debug: Path | None) -> dict:
+                 content: str, output_format: str, cache: Path, debug: Path | None, *,
+                 reframe_cache: Path | None = None, fps: int = FPS) -> dict:
     landscape = output_format == "landscape"
     full = landscape and abs(info["width"] / info["height"] - 16 / 9) < .02
     if content == "gaming":
@@ -621,10 +646,23 @@ def layout_props(path: Path, info: dict, duration: float, words: list[dict], rea
 
     tracked: dict = {}
     if not full and any(s["layout"] == "talk" for s in scenes):
-        try:
-            tracked = reframe.track(path, words, reactions, duration, debug, single_subject=output_format == "square")
-        except Exception as exc:
-            log(f"  Speaker tracking unavailable ({exc}). Using a static crop.")
+        if reframe_cache and debug is None and reframe_cache.is_file():
+            try:
+                tracked = json.loads(reframe_cache.read_text())
+                if "hookSec" in tracked:
+                    tracked["hookFrame"] = round(tracked["hookSec"] * fps)
+            except (OSError, ValueError, TypeError):
+                tracked = {}
+        if not tracked:
+            try:
+                tracked = reframe.track(path, words, reactions, duration, debug, single_subject=output_format == "square")
+                if reframe_cache and debug is None and tracked:
+                    try:
+                        save_json(reframe_cache, tracked)
+                    except OSError:
+                        pass
+            except Exception as exc:
+                log(f"  Speaker tracking unavailable ({exc}). Using a static crop.")
 
     segments = []
     for scene in scenes:
@@ -658,21 +696,97 @@ def layout_props(path: Path, info: dict, duration: float, words: list[dict], rea
     return props
 
 
-def bundle_run(remotion: str, scratch: Path, run_dir: Path) -> str:
-    # Bundle only this run's public assets. Later cuts appear through the same directory link.
-    public = scratch / "public"
-    job_dir = public / "jobs" / run_dir.parent.name
-    job_dir.mkdir(parents=True)
-    (job_dir / run_dir.name).symlink_to(run_dir)
+def has_headless_shell() -> bool:
+    """True when Remotion's patched chrome-headless-shell is installed (shared-memory capture)."""
+    if os.environ.get("CLIPFORGE_SYSTEM_CHROME") == "1":
+        return False
+    folder = RENDER_DIR / "node_modules/.remotion/chrome-headless-shell"
+    return folder.is_dir() and any(folder.iterdir())
+
+
+def _render_source_hash() -> str:
+    digest = hashlib.sha256()
+    paths: list[Path] = []
+    src_dir = RENDER_DIR / "src"
+    if src_dir.is_dir():
+        paths.extend(sorted(p for p in src_dir.rglob("*") if p.is_file()))
+    for extra in ("package.json", "remotion.config.ts"):
+        p = RENDER_DIR / extra
+        if p.is_file():
+            paths.append(p)
+    for path in paths:
+        digest.update(str(path.relative_to(RENDER_DIR)).encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+def _link_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _link_tree(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        target = dst_dir / item.name
+        if item.is_dir():
+            _link_tree(item, target)
+        elif item.is_file():
+            _link_file(item, target)
+
+
+def ensure_bundle(remotion: str, scratch: Path, run_dir: Path) -> tuple[str, Path | None]:
+    """Reuse a persistent webpack bundle in work/remotion-bundle/<hash> with zero-copy hardlinked assets."""
+    if not (RENDER_DIR / "src/index.ts").is_file() or not Path(remotion).is_file():
+        return "src/index.ts", None
+    bundle_root = WORK_DIR / "remotion-bundle"
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    cached = bundle_root / _render_source_hash()
+    if not (cached / "index.html").is_file():
+        with (bundle_root / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not (cached / "index.html").is_file():
+                with tempfile.TemporaryDirectory(dir=bundle_root) as tmp:
+                    empty_pub = Path(tmp) / "empty-public"
+                    empty_pub.mkdir()
+                    built = Path(tmp) / "bundle"
+                    result = subprocess.run(
+                        [remotion, "bundle", "src/index.ts", f"--public-dir={empty_pub}", f"--out-dir={built}"],
+                        cwd=RENDER_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    )
+                    if result.returncode:
+                        raise RuntimeError(f"Remotion bundle failed: {result.stdout.strip()}")
+                    if cached.exists():
+                        shutil.rmtree(cached)
+                    built.replace(cached)
+    entry = scratch / "entry"
+    entry.mkdir(parents=True, exist_ok=True)
+    for item in cached.iterdir():
+        if item.name == "public":
+            continue
+        if item.is_dir():
+            _link_tree(item, entry / item.name)
+        elif item.is_file():
+            _link_file(item, entry / item.name)
+    public = entry / "public"
+    bundle_run_dir = public / "jobs" / run_dir.parent.name / run_dir.name
+    bundle_run_dir.mkdir(parents=True)
     for name in ("fonts", "sfx"):
-        (public / name).symlink_to(RENDER_DIR / "public" / name)
-    bundle = scratch / "bundle"
-    # A non-TTY also prevents the CLI from prompting to add this temporary bundle to .gitignore.
-    result = subprocess.run([remotion, "bundle", "src/index.ts", f"--public-dir={public}", f"--out-dir={bundle}"],
-                            cwd=RENDER_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if result.returncode:
-        raise RuntimeError(f"Remotion bundle failed: {result.stdout.strip()}")
-    return str(bundle)
+        src_pub = RENDER_DIR / "public" / name
+        if src_pub.is_dir():
+            _link_tree(src_pub, public / name)
+    return str(entry), bundle_run_dir
+
+
+def bundle_run(remotion: str, scratch: Path, run_dir: Path) -> str:
+    return ensure_bundle(remotion, scratch, run_dir)[0]
 
 
 def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, work: Path,
@@ -691,7 +805,8 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                     brands.resolve(WORK_DIR, args.brand)["brandProps"])
         brand = brands.render_props(WORK_DIR, brands.Brand.model_validate(template)) if template else None
         tracks: dict[Path, str] = {}
-        entry = bundle_run(remotion, Path(scratch), run_dir) if len(indices) > 1 else "src/index.ts"
+        tracks_lock = threading.Lock()
+        entry, bundle_run_dir = ensure_bundle(remotion, Path(scratch), run_dir)
 
         if args.captions == "english":
             from .captions import english_text
@@ -702,28 +817,51 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
         if override:
             options = override["options"]
             args.effects = options["effects"]
+            if options.get("style"):
+                args.style = options["style"]
+            if options.get("hook_style"):
+                args.hook_style = options["hook_style"]
             if not options["music"]:
                 args.music = "off"
             elif args.music == "off":
                 args.music = "auto"
+        is_draft = getattr(args, "quality", "hd") == "draft"
+        try:
+            src_fps = media.probe(src).get("fps", FPS)
+        except Exception:
+            src_fps = FPS
+        if args.fps == "60":
+            target_fps = 60
+        elif args.fps == "30":
+            target_fps = 30
+        elif is_draft:
+            target_fps = 24
+        elif content == "gaming" and src_fps >= 48:
+            target_fps = 60
+        else:
+            target_fps = FPS
+
         assessed = assess_words([word | {"sourceIndex": i} for i, word in enumerate(words)])
         speech = music.speech_intervals(assessed)
-        for i, rank in enumerate(indices, 1):
+        fillers = HINGLISH_FILLERS if content == "talk" and language in ("en", "hi") else set()
+        workers = 2 if len(indices) >= 2 else 1
+        headless = has_headless_shell()
+        cpus = os.cpu_count() or 4
+        if headless:
+            concurrency = str(min(8, max(4, cpus // 2)) if workers > 1 else min(12, max(6, cpus * 4 // 5)))
+        else:
+            concurrency = "2"
+
+        # Pre-compute silence/spans/captions and run Haiku caption proofreading in parallel for multi-clip batches.
+        prepared: dict[int, dict] = {}
+        proofread_todo: list[tuple[int, list[dict], dict]] = []
+        for rank in indices:
             c = clips[rank - 1]
             if override:
                 c = c | {k: override[k] for k in ("start", "end", "hook")}
                 teaser = c.get("teaser")
                 if teaser and not (c["start"] <= teaser["start"] < teaser["end"] <= c["end"]):
                     c.pop("teaser")
-            name = f"{rank:02d}-{slug(c['title'])}"
-            log(f"clip {i}/{len(indices)}: {c['title']}")
-
-            def clip_step(stage: str, fraction: float, label: str, **details: object) -> None:
-                pct = 40 + int(59 * (i - 1 + fraction) / len(indices))
-                progress.emit(stage, pct, f"{label} {i}/{len(indices)}", clip=rank, **details)
-
-            clip_step("cut", 0, "Cutting clip")
-            cut_path = run_dir / f"{name}.mp4"
             silence = []
             if not args.no_jumpcuts and (content != "gaming" or c.get("quietMotion")):
                 try:
@@ -733,30 +871,23 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 if content == "gaming":
                     silence = [(max(a, x), min(b, y)) for a, b in silence for x, y in c["quietMotion"]
                                if x < b and a < y]
-                    # Protect even a purely chat-driven payoff inside a still, quiet shot.
                     for peak in c.get("hypePeaks", []):
                         t = peak["time"]
                         silence = [(lo, hi) for a, b in silence for lo, hi in
                                    ((a, min(b, t - 1)), (max(a, t + 1), b)) if lo < hi]
             spans, original = edit_words(assessed, c["start"], c["end"], silence,
                                          english=content == "talk" and language == "en" and not mixed,
-                                         teaser=c.get("teaser"))
+                                         teaser=c.get("teaser"), fps=target_fps, fillers=fillers)
             peaks = c.get("hypePeaks", [])
             strongest = max(peaks, key=lambda p: p["score"], default=None)
             slow_index = None
             if content == "gaming" and args.replays and strongest and strongest["score"] >= .9:
-                spans, original, slow_index = insert_replay(spans, original, strongest["time"], bool(c.get("teaser")))
-            media.cut_edits(src, spans, cut_path, slow_index)
-            cut_info = media.probe(cut_path)
-
-            poster = (args.poster_dir or out_dir) / f"{rank:02d}.poster.jpg"
-            media.write_poster(cut_path, poster, cut_info["duration"] / 2)
-
+                spans, original, slow_index = insert_replay(spans, original, strongest["time"], bool(c.get("teaser")), fps=target_fps)
             total_frames = 0
-            reaction_times = []
-            cut_frames = []
+            reaction_times: list[float] = []
+            cut_frames: list[int] = []
             payoff_sec = None
-            hype_frames = []
+            hype_frames: list[int] = []
             replay_frames = None
             for span_index, (lo, hi) in enumerate(spans):
                 stretch = 1 / REPLAY_SPEED if span_index == slow_index else 1
@@ -764,75 +895,176 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
                 if span_index == slow_index:
                     replay_frames = [total_frames, total_frames + frames]
                 if stretch == 1 and (span_index or not c.get("teaser")):
-                    hype_frames.extend(total_frames + int(p["time"] * FPS - lo) for p in peaks
-                                       if p["score"] >= .8 and lo <= p["time"] * FPS < hi)
-                # The teaser is replayed in the story after its opening preview.
+                    hype_frames.extend(total_frames + int(p["time"] * target_fps - lo) for p in peaks
+                                       if p["score"] >= .8 and lo <= p["time"] * target_fps < hi)
                 if span_index and stretch == 1 and c.get("teaser"):
-                    payoff = c["teaser"]["start"] * FPS
+                    payoff = c["teaser"]["start"] * target_fps
                     if lo <= payoff < hi:
-                        payoff_sec = (total_frames + payoff - lo) / FPS
+                        payoff_sec = (total_frames + payoff - lo) / target_fps
                 if total_frames:
                     cut_frames.append(total_frames)
                 for moment in c.get("reaction_moments", []):
-                    if lo <= moment * FPS < hi:
-                        reaction_times.append((total_frames + (moment * FPS - lo) * stretch) / FPS)
+                    if lo <= moment * target_fps < hi:
+                        reaction_times.append((total_frames + (moment * target_fps - lo) * stretch) / target_fps)
                 total_frames += frames
-            kept, decision = reliable_captions(original, cut_frames)
-            log(f"  {decision}")
+            kept, decision = reliable_captions(original, [round(f * FPS / target_fps) for f in cut_frames])
+            if kept and not override:
+                kept = normalize_words(kept)
             clip_words = localize(kept, args.captions, work) if kept else []
-            emphasis = {token(e) for e in c["emphasis"]}
-            moments = list(c.get("emoji_moments", []))
+            prepared[rank] = {
+                "clip": c, "spans": spans, "original": original, "slow_index": slow_index,
+                "total_frames": total_frames, "reaction_times": reaction_times, "cut_frames": cut_frames,
+                "payoff_sec": payoff_sec, "hype_frames": hype_frames, "replay_frames": replay_frames,
+                "kept": kept, "decision": decision, "clip_words": clip_words,
+            }
+            if clip_words and not override and args.proofread and len(clip_words) >= 4:
+                proofread_todo.append((rank, clip_words, c))
+
+        if proofread_todo:
+            cleaned = proofread_many([(w, ctx) for _, w, ctx in proofread_todo], work)
+            for (rank, _, _), updated in zip(proofread_todo, cleaned, strict=True):
+                prepared[rank]["clip_words"] = updated
+
+        clip_fractions: dict[int, float] = {rank: 0.0 for rank in indices}
+        pct_lock = threading.Lock()
+
+        def render_one(i: int, rank: int) -> None:
+            item = prepared[rank]
+            c = item["clip"]
+            spans = item["spans"]
+            original = item["original"]
+            slow_index = item["slow_index"]
+            total_frames = item["total_frames"]
+            reaction_times = item["reaction_times"]
+            cut_frames = item["cut_frames"]
+            payoff_sec = item["payoff_sec"]
+            hype_frames = item["hype_frames"]
+            replay_frames = item["replay_frames"]
+            kept = item["kept"]
+            clip_words = item["clip_words"]
+            name = f"{rank:02d}-{slug(c['title'])}"
+            log(f"clip {i}/{len(indices)}: {c['title']}")
+            log(f"  {item['decision']}")
+
+            def clip_step(stage: str, fraction: float, label: str, **details: object) -> None:
+                with pct_lock:
+                    clip_fractions[rank] = max(clip_fractions[rank], fraction)
+                    if workers == 1:
+                        pct = 40 + int(59 * (i - 1 + fraction) / len(indices))
+                    else:
+                        pct = 40 + int(59 * sum(clip_fractions.values()) / len(indices))
+                progress.emit(stage, pct, f"{label} {i}/{len(indices)}", clip=rank, **details)
+
+            clip_step("cut", 0, "Cutting clip")
+            cut_path = run_dir / f"{name}.mp4"
+            media.cut_edits(src, spans, cut_path, slow_index, fps=target_fps, color_grade=args.color_grade)
+            if bundle_run_dir is not None and cut_path.is_file():
+                _link_file(cut_path, bundle_run_dir / cut_path.name)
+            cut_info = media.probe(cut_path)
+
+            poster = (args.poster_dir or out_dir) / f"{rank:02d}.poster.jpg"
+            media.write_poster(cut_path, poster, cut_info["duration"] / 2)
+
+            apply_emphasis(kept, clip_words, c.get("emphasis", []))
+            emoji_moments = list(c.get("emoji_moments", []))
             for source_word, label in zip(kept, clip_words, strict=True):
                 key = token(source_word["text"])
                 if not args.speaker_colors:
                     label.pop("speaker", None)
-                label["marked"] = key in emphasis
-                for moment in moments:
+                for moment in emoji_moments:
                     if token(moment["word"]) == key:
                         label["emoji"] = moment["emoji"]
-                        moments.remove(moment)
+                        emoji_moments.remove(moment)
                         break
             if override:
                 clip_words = caption_overrides(original, clip_words, override["words"])
-            labels = {w.pop("sourceIndex"): w["text"] for w in clip_words}
+            labels = {w.pop("sourceIndex"): w["text"] for w in clip_words if "sourceIndex" in w}
             if override and not override["options"]["captions"]:
                 clip_words = []
             clip_step("track", 0.25, "Tracking faces for clip")
-            edit_id = hashlib.sha256(json.dumps([spans, slow_index]).encode()).hexdigest()[:20]
-            framing = layout_props(cut_path, cut_info, total_frames / FPS, original, reaction_times,
-                                   content, args.format, work / f"facecam-v2-{edit_id}.json",
-                                   work / "debug" if args.debug_frames else None)
-            if c["hook"]:
+            edit_id = hashlib.sha256(json.dumps([spans, slow_index, target_fps]).encode()).hexdigest()[:20]
+            # FPS-independent timeline key lets Preview (24fps) and HD (30/60fps) share reframe & burned-caption caches.
+            timeline_id = hashlib.sha256(json.dumps([
+                [(round(a / target_fps, 3), round(b / target_fps, 3)) for a, b in spans],
+                slow_index, args.format,
+            ]).encode()).hexdigest()[:20]
+            framing = layout_props(cut_path, cut_info, total_frames / target_fps, original, reaction_times,
+                                   content, args.format, work / f"facecam-v2-{timeline_id}.json",
+                                   work / "debug" if args.debug_frames else None,
+                                   reframe_cache=work / f"reframe-v1-{timeline_id}.json", fps=target_fps)
+            if c["hook"] and args.hook_style != "off":
                 opening = framing.get("hookFrame", 0)
                 try:
                     framing["hookFaces"] = facecam.opening_faces(
-                        cut_path, work / f"hook-faces-{edit_id}-{opening}.json", min(total_frames, round(2.5 * FPS)), opening)
+                        cut_path, work / f"hook-faces-v2-{edit_id}-{opening}.json",
+                        min(total_frames, round(2.5 * target_fps)), opening)
                 except Exception as exc:
                     log(f"  Hook face detection unavailable ({exc}). Using tracked face positions.")
+            burned_band = None
+            burned_cache = work / f"burned-v1-{timeline_id}.json"
+            if burned_cache.is_file():
+                try:
+                    burned_band = json.loads(burned_cache.read_text())
+                except (OSError, ValueError):
+                    burned_band = None
+            else:
+                try:
+                    burned_band = facecam.detect_burned_captions(cut_path)
+                    try:
+                        save_json(burned_cache, list(burned_band) if burned_band else None)
+                    except OSError:
+                        pass
+                except Exception:
+                    burned_band = None
+            if burned_band:
+                log(f"  Detected existing burned-in captions at y={burned_band[0]:.2f}..{burned_band[1]:.2f}")
             try:
-                onsets = music.onset_frames(cut_path, FPS)
+                onsets = music.onset_frames(cut_path, target_fps)
             except (OSError, subprocess.SubprocessError) as exc:
                 log(f"  Audio onset detection unavailable ({exc}).")
                 onsets = []
+            try:
+                audio_env = music.audio_envelope(cut_path)
+            except (OSError, subprocess.SubprocessError):
+                audio_env = []
             track = music.select_track(MUSIC_DIR, args.music, args.vibe, c, rank)
-            if track and track not in tracks:
-                filename = f"bed-{len(tracks)}{track.suffix.lower()}"
-                shutil.copyfile(track, run_dir / filename)
-                tracks[track] = f"jobs/{job}/{run_dir.name}/{filename}"
+            music_src = None
+            if track:
+                with tracks_lock:
+                    if track not in tracks:
+                        filename = f"bed-{len(tracks)}{track.suffix.lower()}"
+                        bed_dst = run_dir / filename
+                        shutil.copyfile(track, bed_dst)
+                        if bundle_run_dir is not None:
+                            _link_file(bed_dst, bundle_run_dir / filename)
+                        tracks[track] = f"jobs/{job}/{run_dir.name}/{filename}"
+                    music_src = tracks[track]
+            marked_frames = [round(w["start"] * target_fps) for w in clip_words if w.get("marked")]
+            if not marked_frames:
+                emphasis_set = {token(e) for e in c.get("emphasis", [])}
+                marked_frames = [round(w["start"] * target_fps) for w in original if token(w["text"]) in emphasis_set]
             props = {
                 "videoSrc": f"jobs/{job}/{run_dir.name}/{name}.mp4",
                 "srcWidth": cut_info["width"],
                 "srcHeight": cut_info["height"],
-                "durationSec": total_frames / FPS,
+                "fps": target_fps,
+                "durationSec": total_frames / target_fps,
                 "cutFrames": cut_frames,
                 **({"replayFrames": replay_frames} if replay_frames else {}),
                 "hypeFrames": sorted(hype_frames),
                 "style": args.style,
-                "musicSrc": tracks[track] if track else None,
-                "speech": music.edited_speech(speech, spans, slow_index),
+                "hookStyle": args.hook_style,
+                **({"hookHighlight": c["hook_highlight"]} if c.get("hook_highlight") else {}),
+                **({"emojis": args.emojis} if args.emojis is not None else {}),
+                "loopFade": args.loop_fade,
+                "safeZone": "social" if args.format == "vertical" else "none",
+                **({"burnedCaptionBand": list(burned_band)} if burned_band else {}),
+                "musicSrc": music_src,
+                "speech": music.edited_speech(speech, spans, slow_index, fps=target_fps),
+                **({"audioEnvelope": audio_env} if audio_env else {}),
                 "onsetFrames": onsets,
-                "emphasisFrames": [round(w["start"] * FPS) for w in original if token(w["text"]) in emphasis],
-                "reactionFrames": [round(t * FPS) for t in reaction_times],
+                "emphasisFrames": marked_frames,
+                "reactionFrames": [round(t * target_fps) for t in reaction_times],
                 "effects": args.effects,
                 **({"brand": brand} if brand else {}),
                 **framing,
@@ -850,14 +1082,23 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
 
             out = out_dir / f"{name}.mp4"
             clip_step("render", 0.45, "Rendering clip", clip_pct=0)
-            log("  rendering...")
+            log(f"  rendering ({'540p preview' if is_draft else '1080p HD'}, {target_fps}fps, c={concurrency})...")
             render_start = time.monotonic()
+            bitrate = "2500k" if is_draft else ("14M" if target_fps >= 48 else "10M")
+            jpeg_quality = "82" if is_draft else "95"
+            cmd = [remotion, "render", entry, "Clip", "", f"--props={run_props}",
+                   f"--concurrency={concurrency}", "--codec=h264", "--hardware-acceleration=if-possible",
+                   "--image-format=jpeg", f"--jpeg-quality={jpeg_quality}",
+                   "--pixel-format=yuv420p", "--color-space=bt709", f"--video-bitrate={bitrate}"]
+            if headless:
+                cmd.append("--gl=angle")
+            if is_draft:
+                cmd.append("--scale=0.5")
             with tempfile.TemporaryDirectory(dir=out_dir) as pending:
                 movie = Path(pending) / out.name
+                cmd[4] = str(movie)
                 render_movie(
-                    [remotion, "render", entry, "Clip", str(movie), f"--props={run_props}",
-                     "--concurrency=2", "--codec=h264", "--hardware-acceleration=if-possible",
-                     "--image-format=jpeg", "--video-bitrate=12M"],
+                    cmd,
                     lambda pct: clip_step("render", 0.45 + 0.55 * pct / 100, "Rendering clip", clip_pct=pct),
                 )
                 movie.replace(out)
@@ -865,13 +1106,27 @@ def render(args: argparse.Namespace, progress: Progress, src: Path, job: str, wo
             result = {key: c[key] for key in ("title", "hook", "score", "reason")}
             if args.editor_dir:
                 args.editor_dir.mkdir(parents=True, exist_ok=True)
-                render_settings = {"format": args.format, "style": args.style, "captions": args.captions,
-                                   "effects": args.effects, "music": args.music, "brandProps": template}
+                render_settings = {"format": args.format, "style": args.style, "hook_style": args.hook_style,
+                                   "captions": args.captions, "effects": args.effects, "music": args.music,
+                                   "brandProps": template}
                 save_json(args.editor_dir / f"{rank}.json", {"labels": labels, "render": render_settings})
             result["duration"] = props["durationSec"]
-            result["editing"] = {"effects": args.effects, "music": args.music if args.music in ("auto", "off", *music.MOODS) else "custom",
+            result["quality"] = "draft" if is_draft else "hd"
+            music_label = (args.music.removeprefix("custom:") if args.music.startswith("custom:")
+                           else args.music if args.music in ("auto", "off", *music.MOODS) else "custom")
+            result["editing"] = {"effects": args.effects, "music": music_label,
+                                 "hook_style": args.hook_style,
                                  "brand": brand["name"] if brand else "ClipForge"}
             clip_step("render", 1, "Finished clip", clip_pct=100, result={**result, "filename": out.name})
+
+        if workers == 1:
+            for i, rank in enumerate(indices, 1):
+                render_one(i, rank)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(render_one, i, rank) for i, rank in enumerate(indices, 1)]
+                for future in futures:
+                    future.result()
     log(f"done → {out_dir}")
     progress.emit("done", 100, f"Finished {len(indices)} clips")
     if not args.progress_file:

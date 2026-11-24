@@ -33,7 +33,7 @@ class Sample:
 
 def detect_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN) -> list[Box]:
     h, w = frame.shape[:2]
-    scale = min(1440 / max(w, h), 2.)
+    scale = min(960 / max(w, h), 2.)
     view = cv2.resize(frame, None, fx=scale, fy=scale)
     vh, vw = view.shape[:2]
     detector.setInputSize((vw, vh))
@@ -49,22 +49,37 @@ def detect_faces(frame: np.ndarray, detector: cv2.FaceDetectorYN) -> list[Box]:
 
 
 def opening_faces(path: Path, cache: Path, frames: int, hook_frame: int) -> dict:
-    """Every displayed hook frame, including the optional opening freeze frame."""
+    """Sample displayed hook frames at ~10 Hz (plus exact hook_frame) and fill intermediate frames."""
     if cache.is_file():
         return json.loads(cache.read_text())
     detector = cv2.FaceDetectorYN.create(str(YUNET), "", (320, 320), score_threshold=.65)
     cap = cv2.VideoCapture(str(path))
-    boxes = {}
+    boxes: dict[str, list[Box]] = {}
     try:
-        for i in sorted(set(range(frames)) | {hook_frame}):
-            if i >= frames:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        stride = max(1, round(fps / 10))
+        sampled = list(range(0, frames, stride))
+        targets = sorted(set(sampled) | {hook_frame})
+        cursor = 0
+        for idx in targets:
+            if idx < cursor or idx - cursor > stride + 2:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                cursor = idx
+            while cursor < idx:
+                if not cap.grab():
+                    raise ValueError(f"Cannot skip to hook frame {idx}")
+                cursor += 1
             ok, frame = cap.read()
             if not ok:
-                raise ValueError(f"Cannot read hook frame {i}")
+                raise ValueError(f"Cannot read hook frame {idx}")
+            cursor = idx + 1
             faces = detect_faces(frame, detector)
             if faces:
-                boxes[str(i)] = faces
+                if idx < frames and idx % stride == 0:
+                    for f in range(idx, min(frames, idx + stride)):
+                        boxes[str(f)] = faces
+                else:
+                    boxes[str(idx)] = faces
     finally:
         cap.release()
     save_json(cache, boxes)
@@ -348,6 +363,51 @@ def clip_plan(path: Path, cache: Path, duration: float) -> list[dict]:
     except OSError:
         pass
     return scenes
+
+
+def detect_burned_captions(path: Path, sample_count: int = 12) -> tuple[float, float] | None:
+    """Detect persistent burned-in subtitles in the middle/lower band of the source video.
+
+    Returns normalized vertical bounds (y_lo, y_hi) when strong rhythmic subtitle edges
+    appear repeatedly in a localized horizontal text band, else None.
+    """
+    cap = cv2.VideoCapture(str(path))
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total < 4:
+            return None
+        row_scores = []
+        for index in np.linspace(0, total - 1, min(sample_count, total), dtype=int):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            gray = cv2.cvtColor(cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            # Focus on the center horizontal 68% where subtitles live, ignoring UI sidebars.
+            band = gray[:, 51:269]
+            bright = (band > 215).astype(np.float32)
+            edges = (np.abs(cv2.Sobel(band, cv2.CV_32F, 1, 0)) > 110).astype(np.float32)
+            # Text rows have crisp high-contrast bright pixels adjacent to vertical strokes.
+            text_like = np.minimum(1.0, cv2.dilate(bright, np.ones((3, 5), np.uint8)) * edges)
+            row_scores.append(text_like.mean(axis=1))
+        if len(row_scores) < 4:
+            return None
+        matrix = np.stack(row_scores)
+        # Only inspect middle-to-bottom area (35%..90%) where burned subtitles appear.
+        lo_row, hi_row = int(180 * 0.35), int(180 * 0.90)
+        # Require text edges to appear in >=35% of frames AND change across frames (not static logos).
+        active = (matrix[:, lo_row:hi_row] > 0.045).mean(axis=0)
+        temporal_var = matrix[:, lo_row:hi_row].std(axis=0)
+        hits = np.where((active >= 0.35) & (temporal_var >= 0.015))[0]
+        if len(hits) < 6:
+            return None
+        y_lo = max(0.0, (lo_row + int(hits.min()) - 4) / 180.0)
+        y_hi = min(1.0, (lo_row + int(hits.max()) + 4) / 180.0)
+        if y_hi - y_lo > 0.38:
+            return None
+        return round(y_lo, 4), round(y_hi, 4)
+    finally:
+        cap.release()
 
 
 def valid_scene(scene: dict) -> bool:

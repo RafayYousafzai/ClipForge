@@ -204,23 +204,24 @@ def audio_signal(path: Path, voice: np.ndarray) -> tuple[np.ndarray, np.ndarray]
             np.clip(.65 * spike(bands, .025) + .35 * loud, 0, 1) * ~voice)
 
 
-def visual_motion(path: Path, size: int, scenes: list[dict]) -> np.ndarray:
+def _decode_motion(cmd: list[str], size: int, scenes: list[dict], *, samples_per_step: int = 2) -> np.ndarray:
     width, height = 160, 90
     motion = np.zeros(size)
     previous = None
     scene = 0
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-an", "-vf",
-           f"fps=4,scale={width}:{height}:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+    step_hz = samples_per_step / STEP
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         assert proc.stdout
-        for n in range(2 * size):
+        total = samples_per_step * size
+        n = -1
+        for n in range(total):
             raw = proc.stdout.read(width * height)
             if len(raw) != width * height:
                 break
             frame = np.frombuffer(raw, np.uint8).reshape(height, width)
             if previous is not None:
                 diff = cv2.absdiff(previous, frame)
-                while scene < len(scenes) and scenes[scene]["end"] <= n / 4:
+                while scene < len(scenes) and scenes[scene]["end"] <= n / step_hz:
                     scene += 1
                 if scene < len(scenes) and (box := scenes[scene].get("facecam")):
                     x, y, w, h = box
@@ -228,14 +229,31 @@ def visual_motion(path: Path, size: int, scenes: list[dict]) -> np.ndarray:
                 # A small moving target can be lost in a whole-frame mean. Include local action.
                 tiles = diff.reshape(9, 10, 16, 10).mean(axis=(1, 3))
                 energy = max(diff.mean(), .45 * tiles.max()) / 255
-                motion[n // 2] = max(motion[n // 2], energy)
+                motion[n // samples_per_step] = max(motion[n // samples_per_step], energy)
             previous = frame
         # Allow rounding differences between the container duration and decoded frames.
         proc.stdout.close()
         status = proc.wait()
-        if previous is None or (status and n < 2 * size - 1):
+        if previous is None or (status and n < total - 1):
             raise ValueError("incomplete video decode")
     return motion
+
+
+def visual_motion(path: Path, size: int, scenes: list[dict]) -> np.ndarray:
+    base = ["-an", "-vf", "fps=4,scale=160:90:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+    try:
+        return _decode_motion(["ffmpeg", "-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(path), *base],
+                              size, scenes, samples_per_step=2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return _decode_motion(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), *base],
+                              size, scenes, samples_per_step=2)
+
+
+def visual_motion_keyframes(path: Path, size: int) -> np.ndarray:
+    """Fast keyframe-only motion scan for talk videos (~40-50x faster on long 60fps AV1/HEVC VODs)."""
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-skip_frame", "nokey", "-i", str(path), "-an",
+           "-vf", "fps=2,scale=160:90:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+    return _decode_motion(cmd, size, [], samples_per_step=1)
 
 
 def peaks(curve: np.ndarray, channels: dict[str, np.ndarray], rate: np.ndarray,
@@ -279,7 +297,7 @@ def cached_analysis(cache: Path, duration: float) -> dict | None:
 
 
 def analyze(src: Path, audio: Path, words: list[dict], duration: float, chat: Path | None,
-            cache: Path) -> dict:
+            cache: Path, *, gaming: bool = True) -> dict:
     if saved := cached_analysis(cache, duration):
         return saved
     size = max(1, math.ceil(duration / STEP))
@@ -293,13 +311,15 @@ def analyze(src: Path, audio: Path, words: list[dict], duration: float, chat: Pa
         channels["loud reaction"], channels["game burst"] = audio_signal(audio, voice)
     except Exception as exc:
         print(f"Hype audio unavailable ({exc})", flush=True)
-    try:
-        scenes = facecam.clip_plan(src, cache.parent / "source-facecam.json", duration)
-    except Exception:
-        scenes = []
+    scenes: list[dict] = []
+    if gaming:
+        try:
+            scenes = facecam.clip_plan(src, cache.parent / "source-facecam.json", duration)
+        except Exception:
+            scenes = []
     motion = None
     try:
-        motion = visual_motion(src, size, scenes)
+        motion = visual_motion(src, size, scenes) if gaming else visual_motion_keyframes(src, size)
         channels["motion/flash"] = np.clip(.65 * spike(motion, .09) + .35 * motion / .22, 0, 1)
     except Exception as exc:
         print(f"Hype motion unavailable ({exc})", flush=True)

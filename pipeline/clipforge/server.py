@@ -28,9 +28,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, Json, StrictInt
 
-from . import brands, preferences
-from .clip_editor import ClipEdit, EditorSource, editor_draft, words_path
-from .music import Effects, Music
+from . import brands, music, preferences
+from .clip_editor import CaptionStyle, ClipEdit, EditorSource, HookStyle, editor_draft, words_path
+from .music import BUILTIN_MUSIC, Effects, Music
 from .moments import json_default, save_json
 from .push import TITLES, SubscribeRequest, deliver, vapid_keys
 from .media import download_path, probe, write_poster
@@ -43,6 +43,9 @@ CHUNK_SIZE = 8 * 1024 * 1024
 UPLOAD_TIMEOUT = 30 * 60
 
 
+Quality = Literal["draft", "hd"]
+
+
 class UploadRequest(BaseModel):
     name: str
     size: Annotated[StrictInt, Field(gt=0)]
@@ -51,12 +54,15 @@ class UploadRequest(BaseModel):
     clips: Annotated[str, Field(pattern=r"^(auto|[1-9]|10)$")] = "auto"
     vibe: str = "auto"
     length: Literal["short", "medium", "long"] = "medium"
-    style: Literal["bold", "clean", "neon"] = "bold"
+    style: CaptionStyle = "bold"
+    hook_style: HookStyle = "auto"
     captions: Literal["roman", "native", "english"] = "roman"
     instructions: str = ""
     effects: Effects = "balanced"
     music: Music = "auto"
     brand: str = "default"
+    quality: Quality = "hd"
+    fast: bool = False
 
 
 def video_name(name: str) -> str:
@@ -66,16 +72,23 @@ def video_name(name: str) -> str:
 
 class RenderOptions(BaseModel):
     format: Literal["vertical", "landscape", "square"] | None = None
-    style: Literal["bold", "clean", "neon"] | None = None
+    style: CaptionStyle | None = None
+    hook_style: HookStyle | None = None
     captions: Literal["auto", "roman", "english", "native"] | None = None
     effects: Effects | None = None
     music: Music | None = None
     brand: str | None = None
+    quality: Quality | None = None
 
 
 class RenderRequest(RenderOptions):
     clips: list[StrictInt]
     shown: list[StrictInt] | None = None
+
+
+class UpgradeRequest(BaseModel):
+    clips: list[StrictInt]
+    variant: str = ""
 
 
 def brand_choice(work: Path, choice: str) -> dict:
@@ -85,19 +98,31 @@ def brand_choice(work: Path, choice: str) -> dict:
         raise HTTPException(422, str(exc)) from exc
 
 
+def validate_web_music(library: Path, choice: str) -> str:
+    if choice in BUILTIN_MUSIC:
+        return choice
+    if choice.startswith("custom:") and music.valid_music_choice(library, choice):
+        return choice
+    raise HTTPException(422, "Unknown music selection.")
+
+
 def variant_name(options: dict, render: dict) -> str:
     """'' for the job's original output options, else e.g. 'landscape-bold-english'."""
     keys = ("format", "style", "captions")
     base = (options.get("format", "vertical"), options.get("style"), options.get("captions"))
     want = tuple(render.get(k) or b for k, b in zip(keys, base))
     merged = options | render
-    defaults = {"effects": "balanced", "music": "off", "brandProps": None}
+    defaults = {"effects": "balanced", "music": "off", "hook_style": "auto", "brandProps": None}
     changed = any(options.get(k, default) != merged.get(k, default) for k, default in defaults.items())
     if not changed:
         return "" if want == base else "-".join(str(v) for v in want)
     brand = merged.get("brandProps")
     stamp = hashlib.sha256(json.dumps(brand, sort_keys=True).encode()).hexdigest()[:10] if brand else "none"
-    return "-".join((*want, merged.get("effects", "balanced"), merged.get("music", "off"), stamp))
+    music_slug = str(merged.get("music", "off")).replace(":", "_").replace("/", "_")
+    parts = [*want, merged.get("effects", "balanced"), music_slug, stamp]
+    if merged.get("hook_style", "auto") != options.get("hook_style", "auto"):
+        parts.append(f"h-{merged.get('hook_style', 'auto')}")
+    return "-".join(str(v) for v in parts)
 
 
 class MoreRequest(BaseModel):
@@ -230,7 +255,11 @@ class JobQueue:
     def finish(self, job: dict) -> None:
         if job.get("active_edit") and job["status"] != "interrupted":
             job.pop("active_edit")
-            job.pop("edit_render_options")
+            job.pop("edit_render_options", None)
+            if job["status"] == "error":
+                job.update(status="done", finished_at=time.time())
+        if job.get("active_upgrade") and job["status"] != "interrupted":
+            job.pop("active_upgrade")
             if job["status"] == "error":
                 job.update(status="done", finished_at=time.time())
         self.save()
@@ -418,6 +447,8 @@ class JobQueue:
             render = job.get("pending_render_options", {}) | {k: v for k, v in (render or {}).items() if v}
             if "brand" in render:
                 render.update(brand_choice(self.root / "work", render["brand"]))
+            if "music" in render:
+                validate_web_music(self.root / "assets/music", render["music"])
             if render.get("captions") == "auto":
                 render["captions"] = "roman"  # roman = native language's Latin script; English stays English
             available = {c["index"] for c in job["candidates"]}
@@ -510,7 +541,7 @@ class JobQueue:
             while (edits / f"{base}-edit{number}.json").exists():
                 number += 1
             version = f"{base}-edit{number}"
-            override = request.model_dump()
+            override = request.model_dump(exclude_none=True)
             changes = {w["i"]: w for w in source.previous.get("words", [])}
             changes.update({w["i"]: w for w in override["words"]})
             override.update(index=index, base=base, words=list(changes.values()))
@@ -527,6 +558,22 @@ class JobQueue:
                 raise
             return {"id": job_id, "status": job["status"], "variant": version}
 
+    def queue_upgrade(self, job_id: str, indices: list[int], variant: str = "") -> dict:
+        with self.changed:
+            job = self.get(job_id)
+            if job["status"] == "expired":
+                raise HTTPException(410, "These clips expired.")
+            if job["status"] not in ("done", "cancelled", "error"):
+                raise HTTPException(409, "Wait for this job to finish before upgrading to HD.")
+            detail = self.detail(job_id)
+            available = {c["index"] for c in detail["clips"] if c.get("variant", "") == variant}
+            if not indices or len(indices) != len(set(indices)) or not available.issuperset(indices):
+                raise HTTPException(422, "Choose one or more distinct finished clips to upgrade.")
+            job["active_upgrade"] = {"variant": variant, "clips": sorted(indices)}
+            self.queue_render(job, indices)
+            self.save()
+            return {"id": job_id, "status": job["status"], "variant": variant, "clips": sorted(indices)}
+
     def queue_more(self, job_id: str, request: MoreRequest | None) -> dict:
         with self.changed:
             job = self.get(job_id)
@@ -542,6 +589,8 @@ class JobQueue:
                 pending = request.output.model_dump(exclude_none=True)
                 if "brand" in pending:
                     brand_choice(self.root / "work", pending["brand"])
+                if "music" in pending:
+                    validate_web_music(self.root / "assets/music", pending["music"])
                 job["pending_render_options"] = pending
             job["more"] = {"id": uuid.uuid4().hex, "previous": job["status"],
                            "query": request.model_dump(exclude={"output"}) if request else None}
@@ -591,18 +640,34 @@ class JobQueue:
                 render_opts = {**options, **(job.get("render_options") or {})} if rendering else options
                 variant = variant_name(options, job.get("render_options") or {}) if rendering else ""
                 edit = job.get("active_edit")
+                upgrade = job.get("active_upgrade")
                 if edit:
                     render_opts = job["edit_render_options"]
                     variant = edit
+                elif upgrade:
+                    variant = upgrade["variant"]
+                    # Preserve edited variant's settings & overrides when upgrading it to HD.
+                    if variant and (run / "edits" / f"{variant}.json").is_file():
+                        edit = variant
+                    meta_path = run / "editor" / (variant or "original") / f"{job['selected'][0]}.json"
+                    if meta_path.is_file():
+                        saved_render = json.loads(meta_path.read_text()).get("render", {})
+                        if saved_render:
+                            render_opts = {**render_opts, **saved_render}
+                quality = "hd" if upgrade else render_opts.get("quality", options.get("quality", "hd"))
                 out = self.root / "output" / job_id / variant if variant else self.root / "output" / job_id
                 command = [sys.executable, "-m", "clipforge.cli", job["source"],
                            "--content", options.get("content", "auto"), "--format", render_opts.get("format", "vertical"),
                            "--vibe", options["vibe"], "--min", str(lo), "--max", str(hi),
                            "--effects", render_opts.get("effects", "balanced"), "--music", render_opts.get("music", "off"),
                            "--brand-json", json.dumps(render_opts.get("brandProps")),
-                           "--style", render_opts["style"], "--captions", render_opts["captions"],
+                           "--style", render_opts["style"], "--hook-style", render_opts.get("hook_style", "auto"),
+                           "--quality", quality,
+                           "--captions", render_opts["captions"],
                            "--selection-file", str(run / "clips.json"),
                            "--out-dir", str(out)]
+                if options.get("fast"):
+                    command.append("--fast")
                 if edit:
                     command.extend(["--edit-file", str(run / "edits" / f"{edit}.json")])
                 if options.get("chat"):
@@ -612,10 +677,13 @@ class JobQueue:
                 if not more:
                     command.append("--instructions=" + options["instructions"])
                 if rendering:
-                    completed = {e["clip"] for e in self.progress(job_id)
-                                 if "result" in e and e.get("variant", "") == variant
-                                 and (out / e["result"]["filename"]).is_file()}
-                    pending = [i for i in job["selected"] if i not in completed]
+                    if upgrade:
+                        pending = list(job["selected"])
+                    else:
+                        completed = {e["clip"] for e in self.progress(job_id)
+                                     if "result" in e and e.get("variant", "") == variant
+                                     and (out / e["result"]["filename"]).is_file()}
+                        pending = [i for i in job["selected"] if i not in completed]
                     if not pending:
                         job.update(status="done", error=None, finished_at=time.time())
                         self.finish(job)
@@ -755,10 +823,12 @@ class JobQueue:
                     rank = event["clip"]
                     variant = event.get("variant", "")
                     path = f"{variant}/{result['filename']}" if variant else result["filename"]
-                    if not (self.root / "output" / job_id / path).is_file():
+                    file_path = self.root / "output" / job_id / path
+                    if not file_path.is_file():
                         continue  # replaced or deleted render
                     clips[(variant, rank)] = {k: result[k] for k in ("title", "hook", "score", "reason")} | {
                         "index": rank, "url": f"/media/{job_id}/{quote(path)}", "variant": variant,
+                        "quality": result.get("quality", "hd"), "version": int(file_path.stat().st_mtime_ns),
                         "editing": result.get("editing"), "duration": result.get("duration"),
                         "format": variant.split("-")[0] if variant else job["options"].get("format", "vertical")}
             return {**self.summary(job), "progress": events, "suggested": suggested,
@@ -784,6 +854,7 @@ class JobQueue:
                     # Cancelling an extra render keeps the job and its finished clips.
                     job.update(status="done", error=None)
                     job.pop("active_edit", None)
+                    job.pop("active_upgrade", None)
                     job.pop("edit_render_options", None)
                     job.setdefault("finished_at", self.last_progress_time(job))
                     job.pop("queued_at", None)
@@ -901,6 +972,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(brands.routes(root / "work"))
+    app.include_router(music.routes(root / "assets/music"))
 
     # Password gate for sharing via a public tunnel (enabled when CLIPFORGE_PASSWORD is set).
     password = os.environ.get("CLIPFORGE_PASSWORD", "")
@@ -940,6 +1012,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
         require_upload_space()
         if data.vibe not in VIBES:
             raise HTTPException(422, "Unknown vibe.")
+        validate_web_music(root / "assets/music", data.music)
         name = video_name(data.name)
         if "\x00" in name or len(os.fsencode(name + ".part")) > 255:
             raise HTTPException(422, "Invalid video filename.")
@@ -1021,7 +1094,10 @@ def create_app(root: Path = ROOT) -> FastAPI:
                chat: Annotated[UploadFile | None, File()] = None,
                vibe: Annotated[str, Form()] = "auto",
                length: Annotated[Literal["short", "medium", "long"], Form()] = "medium",
-               style: Annotated[Literal["bold", "clean", "neon"], Form()] = "bold",
+               style: Annotated[CaptionStyle, Form()] = "bold",
+               hook_style: Annotated[HookStyle, Form()] = "auto",
+               quality: Annotated[Quality, Form()] = "hd",
+               fast: Annotated[bool, Form()] = False,
                captions: Annotated[Literal["roman", "native", "english"], Form()] = "roman",
                instructions: Annotated[str, Form()] = "") -> dict:
         url = url.strip()
@@ -1036,6 +1112,7 @@ def create_app(root: Path = ROOT) -> FastAPI:
             require_upload_space()
         if vibe not in VIBES:
             raise HTTPException(422, "Unknown vibe.")
+        validate_web_music(root / "assets/music", music)
         if url:
             try:
                 parsed = urlsplit(url)
@@ -1045,9 +1122,10 @@ def create_app(root: Path = ROOT) -> FastAPI:
             if not valid:
                 raise HTTPException(422, "Enter a full HTTP or HTTPS video link.")
         job_id = uuid.uuid4().hex
-        options = {"content": content, "format": format, "chat": bool(chat), "clips": clips, "vibe": vibe, "length": length, "style": style,
-                   "captions": captions, "instructions": instructions, "effects": effects, "music": music,
-                   **brand_choice(root / "work", brand)}
+        options = {"content": content, "format": format, "chat": bool(chat), "clips": clips, "vibe": vibe, "length": length,
+                   "style": style, "hook_style": hook_style, "quality": quality, "fast": fast,
+                   "captions": captions, "instructions": instructions,
+                   "effects": effects, "music": music, **brand_choice(root / "work", brand)}
         source = name = url
         if reused:
             source, name = str(reused[0]), reused[1]
@@ -1106,6 +1184,10 @@ def create_app(root: Path = ROOT) -> FastAPI:
     @app.post("/api/jobs/{job_id}/render", status_code=202)
     def render(job_id: str, request: RenderRequest) -> dict:
         return app.state.queue.choose(job_id, request.clips, request.model_dump(exclude={"clips", "shown"}), request.shown)
+
+    @app.post("/api/jobs/{job_id}/upgrade", status_code=202)
+    def upgrade(job_id: str, request: UpgradeRequest) -> dict:
+        return app.state.queue.queue_upgrade(job_id, request.clips, request.variant)
 
     @app.get("/api/jobs/{job_id}/clips/{index}/edit")
     def editor(job_id: str, index: int, variant: str | None = None) -> dict:

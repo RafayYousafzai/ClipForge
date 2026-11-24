@@ -64,8 +64,13 @@ class EditingPolishTest(unittest.TestCase):
             track = music.select_track(MUSIC_DIR, "auto", "auto", {"features": {"vibes": {vibe: 85}}}, 1)
             self.assertEqual(track.parent.name, mood)
             with wave.open(str(track)) as wav:
-                self.assertGreater(wav.getnframes() / wav.getframerate(), 7)
+                self.assertEqual(wav.getframerate(), 48000)
+                self.assertEqual(wav.getnchannels(), 2)
+                self.assertGreater(wav.getnframes() / wav.getframerate(), 12)
             self.assertGreaterEqual(len(music.onset_frames(track, 30)), 8)
+            env = music.audio_envelope(track, hz=10)
+            self.assertGreater(len(env), 100)
+            self.assertTrue(all(0 <= v <= 1 for v in env))
         self.assertIsNone(music.select_track(MUSIC_DIR, "off", "auto", {}, 1))
         with tempfile.TemporaryDirectory() as folder:
             mood_dir = Path(folder) / "hype"
@@ -73,3 +78,30 @@ class EditingPolishTest(unittest.TestCase):
             for name in ("a.wav", "b.MP3", "notes.txt"):
                 (mood_dir / name).touch()
             self.assertEqual(music.select_track(Path(folder), "hype", "funny", {}, 2).name, "b.MP3")
+
+    def test_custom_music_upload_list_delete_and_modern_fonts(self) -> None:
+        brand = brands.Brand(name="Editorial", font="Didot", accent="#ffe082", handle="@edit")
+        self.assertEqual(brand.font, "Didot")
+        self.assertEqual(brands.Brand(name="Punch", font="DIN Condensed").font, "DIN Condensed")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wav:
+                wav.setparams((2, 2, 48000, 0, "NONE", ""))
+                wav.writeframes(b"\x00\x00" * 4800)
+            with TestClient(create_app(root)) as client:
+                self.assertEqual(client.get("/api/music").json(), {"tracks": []})
+                up = client.post("/api/music", files={"file": ("My Bed!.wav", buf.getvalue(), "audio/wav")})
+                self.assertEqual(up.status_code, 201, up.text)
+                track_id = up.json()["id"]
+                self.assertEqual(track_id, "custom:My-Bed.wav")
+                self.assertEqual(len(client.get("/api/music").json()["tracks"]), 1)
+                selected = music.select_track(root / "assets/music", track_id, "auto", {}, 1)
+                self.assertIsNotNone(selected)
+                assert selected is not None
+                self.assertEqual(selected.name, "My-Bed.wav")
+                bad = client.post("/api/music", files={"file": ("fake.mp3", b"not audio", "audio/mpeg")})
+                self.assertEqual(bad.status_code, 422)
+                deleted = client.delete("/api/music/My-Bed.wav")
+                self.assertEqual(deleted.status_code, 200)
+                self.assertEqual(deleted.json()["tracks"], [])

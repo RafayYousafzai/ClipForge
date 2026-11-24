@@ -83,6 +83,12 @@ def separate(audio: Path, output: Path, report: Callable[[], None]) -> Path:
     with sf.SoundFile(audio) as source, TemporaryDirectory(dir=output.parent) as tmp:
         model = _load_demucs()
         device = "mps" if torch.backends.mps.is_available() else "cpu"
+        if device != "cpu":
+            try:
+                model.to(device)
+            except (RuntimeError, NotImplementedError):
+                device = "cpu"
+                model.cpu()
         pending = Path(tmp) / output.name
         # Overlapping context protects words on a block boundary. Write only its core.
         block = RATE * 30

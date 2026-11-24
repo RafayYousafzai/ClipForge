@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {gamingView} from '../src/Gaming';
+import {resolveHookStyle} from '../src/HookCard';
+import {safeBounds} from '../src/safeZone';
 import {soundCues} from '../src/sound';
 import {activeCaption, chunkWords} from '../src/timeline';
-import {musicGain, scheduleEffects} from '../src/effects';
+import {jumpCutZoom, musicGain, scheduleEffects} from '../src/effects';
 import type {Box, ClipProps} from '../src/types';
 
 test('source centre projects to panel centre with a webcam on either side', () => {
@@ -75,4 +77,34 @@ test('one major visual per 1.5s across replay, shake, transition, sticker and em
   const events = scheduleEffects({...base, hypeFrames: [], replayFrames: undefined}, 30,
     [{...word, start: 8}], [170]);
   assert.deepEqual(events.map(e => e.kind), ['sticker', 'reaction', 'whip', 'punch']);
+  const cleanEvents = scheduleEffects({...base, style: 'clean', hypeFrames: [], replayFrames: undefined}, 30,
+    [{...word, start: 8}], [170]);
+  assert.ok(cleanEvents.every(e => e.kind !== 'sticker'));
+});
+
+test('audio envelope ducks music during non-speech laughter and bursts', () => {
+  // 10 Hz envelope: quiet at t=1.0s, loud burst (1.0) at t=3.0s
+  const envelope = Array.from({length: 60}, (_, i) => (i >= 28 && i <= 35 ? 1 : 0));
+  const quietGain = musicGain(30, 30, 180, [], envelope);
+  const laughGain = musicGain(90, 30, 180, [], envelope);
+  assert.ok(quietGain > 0.22);
+  assert.ok(laughGain < 0.12);
+});
+
+test('jumpCutZoom alternates framing across silence cuts and respects social safe zones', () => {
+  const before = jumpCutZoom(10, [60, 120], 30, 1, true);
+  const afterOne = jumpCutZoom(65, [60, 120], 30, 1, true);
+  const afterTwo = jumpCutZoom(125, [60, 120], 30, 1, true);
+  assert.equal(before, 1);
+  assert.ok(afterOne > 1.07 && afterOne < 1.12);
+  assert.equal(afterTwo, 1);
+  assert.equal(jumpCutZoom(65, [60], 30, 1, false), 1);
+
+  const verticalSafe = safeBounds('vertical', 1080, 1920, 'social');
+  assert.ok(verticalSafe.top >= 250);
+  assert.ok(verticalSafe.bottom <= 1450);
+  assert.ok(verticalSafe.handleBottomPct >= 24);
+  assert.equal(resolveHookStyle('auto', 'clean'), 'editorial');
+  assert.equal(resolveHookStyle('auto', 'bold'), 'pill');
+  assert.equal(resolveHookStyle('auto', 'pill'), 'glass');
 });

@@ -107,6 +107,8 @@ class HighlightsTest(unittest.TestCase):
         words = [{"text": "Commentary " * 12 + ".", "start": i, "end": i + 1} for i in range(duration)]
         peaks = [{"time": i, "score": .99 if i % 1440 == 1200 else .5, "reason": "chat",
                   "start": i - 12, "end": i + 3, "chatRate": 45} for i in range(0, duration, 10)]
+        import threading
+        lock = threading.Lock()
         calls = []
         suggestion = {"count": 2, "vibe": "action", "why": "Two clutch wins"}
 
@@ -115,13 +117,15 @@ class HighlightsTest(unittest.TestCase):
             if "ranked" in schema["properties"]:
                 self.assertNotIn("Commentary", prompt)
                 return {"ranked": [19, 0], "suggested": suggestion}
-            lo, hi = windows[len(calls)]
-            self.assertIn(f"[{lo + 1200:.1f}] (HYPE 0.99", prompt)
-            self.assertIn("(CHAT SPIKE 45 msg/s)", prompt)
             markers = re.findall(r"\[([\d.]+)\] \(HYPE", prompt)
             self.assertEqual(len(markers), 60)
+            t0 = float(markers[0])
+            lo, hi = next((a, b) for a, b in windows if a <= t0 < b and (f"[{a + 1200:.1f}] (HYPE 0.99" in prompt))
+            self.assertIn(f"[{lo + 1200:.1f}] (HYPE 0.99", prompt)
+            self.assertIn("(CHAT SPIKE 45 msg/s)", prompt)
             self.assertTrue(all(lo <= float(t) < hi for t in markers))
-            calls.append(prompt)
+            with lock:
+                calls.append(prompt)
             return {"clips": [{"title": "Win", "reason": "Payoff", "score": 88, "start": lo + 10, "end": lo + 30}],
                     "suggested": suggestion}
 
@@ -199,3 +203,16 @@ class HighlightsTest(unittest.TestCase):
             {"text": "after", "start": 8, "end": 9}], 14, True)
         self.assertEqual((spans[slow], [(w["start"], w["end"]) for w in words]),
                          ((399, 435), [(1, 2), (5, 5.5), (10, 11)]))
+
+    def test_talk_hype_skips_facecam_and_uses_keyframe_motion(self) -> None:
+        src = self.video("drawbox=color=white:t=fill:enable='between(t,4,5)'", 8)
+        audio = self.root / "talk.wav"
+        with wave.open(str(audio), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", ""))
+            wav.writeframes(np.zeros(8 * 16000, dtype="<i2").tobytes())
+        with patch.object(hype.facecam, "clip_plan", side_effect=AssertionError("should skip on talk")), \
+                patch.object(hype, "visual_motion", side_effect=AssertionError("should use keyframes on talk")):
+            data = hype.analyze(src, audio, [], 8, None, self.root / "talk-hype.json", gaming=False)
+        self.assertEqual(len(data["curve"]), 16)
+        self.assertIsNotNone(data["motion"])
+        self.assertEqual(len(data["motion"]), 16)

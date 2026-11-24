@@ -9,8 +9,8 @@ type Moment = { index: number; title: string; hook: string; score: number; reaso
 type Candidate = Moment & { start: number; end: number; duration: number; sparkline?: number[] }
 type EventLine = { stage: string; variant?: string; pct: number; message: string; at?: number; eta?: number; clip?: number; clip_pct?: number
   duration?: number; language?: string; mixed?: boolean; laugh_count?: number | null; content?: string; snippet?: string; result?: unknown }
-type Editing = { effects: string; music: string; brand: string }
-type RenderOptions = Partial<Editing & { format: string; style: string; captions: string; length: string }>
+type Editing = { effects: string; music: string; brand: string; hook_style?: string }
+type RenderOptions = Partial<Editing & { format: string; style: string; captions: string; length: string; quality: 'draft' | 'hd'; fast: boolean }>
 export type Detail = Job & {
   progress: EventLine[]
   suggested: { count: number; vibe: string; why: string } | null
@@ -21,8 +21,9 @@ export type Detail = Job & {
   new_from?: number | null
   selected?: number[]
   active_edit?: string
+  active_upgrade?: { variant: string; clips: number[] }
   queued_at?: number
-  clips: (Moment & { url: string; duration?: number; variant?: string; format?: string; editing?: Editing })[]
+  clips: (Moment & { url: string; version?: number; quality?: 'draft' | 'hd'; duration?: number; variant?: string; format?: string; editing?: Editing })[]
   options?: RenderOptions
   render_options?: RenderOptions
   pending_render_options?: RenderOptions
@@ -130,7 +131,10 @@ export function Timeline({ job, children }: { job: Detail; children: ReactNode }
   const laughs = reactionCount(events)
   const content = job.content ?? events.find(e => e.content)?.content
   const count = job.selected?.length ?? job.suggested?.count
-  const estimates = [undefined, duration && duration / 40, 150, undefined, count && 15 * count, count && 90 * count]
+  const isDraft = !job.active_upgrade && (job.render_options?.quality ?? job.options?.quality) === 'draft'
+  const selectEst = job.options?.fast ? 28 : 55
+  const renderPerClip = isDraft ? 5 : 16
+  const estimates = [undefined, duration && duration / 40, selectEst, undefined, count && 3 * count, count && renderPerClip * count]
   const pct = job.status === 'done' ? 100 : last?.pct ?? 0
   const estimate = current === undefined ? undefined : estimates[current]
   let eta = '—'
@@ -192,10 +196,16 @@ export function Analysis({ job }: { job: Detail }) {
   </section>
 }
 
-type Preview = Moment & { url: string; variant?: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
+type Preview = Moment & { url: string; version?: number; quality?: 'draft' | 'hd'; variant?: string; duration?: number; start?: number; end?: number; sparkline?: number[] }
 
-function Poster({ clip, jobId, midpoint, open, children, download }: {
+function mediaSrc(clip: Preview) {
+  const base = clip.version ? `${clip.url}?v=${clip.version}` : clip.url
+  return clip.start == null ? base : `${base}#t=${clip.start},${clip.end}`
+}
+
+function Poster({ clip, jobId, midpoint, open, children, download, onUpgrade, busy }: {
   clip: Preview; jobId: string; midpoint?: number; open: () => void; children?: ReactNode; download?: string
+  onUpgrade?: () => void; busy?: boolean
 }) {
   const [missingPoster, setMissingPoster] = useState(false)
   const [hover, setHover] = useState(false)
@@ -203,6 +213,8 @@ function Poster({ clip, jobId, midpoint, open, children, download }: {
   const [measured, setMeasured] = useState<number>()
   const duration = measured ?? clip.duration
   const label = duration != null && Number.isFinite(duration) ? formatDuration(duration) : undefined
+  const isDraft = clip.quality === 'draft'
+  const src = mediaSrc(clip)
   function stop() {
     setHover(false)
     setPlaying(false)
@@ -216,18 +228,26 @@ function Poster({ clip, jobId, midpoint, open, children, download }: {
         {(hover || download && !clip.duration && measured == null) && <video muted playsInline autoPlay={hover} preload="metadata"
           style={{ opacity: playing ? 1 : 0 }} onPlaying={() => setPlaying(true)}
           onLoadedMetadata={e => { if (download) setMeasured(e.currentTarget.duration) }}
-          src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`} />}
+          src={src} />}
       </button>
+      {download && clip.quality && <span className={`quality-badge ${isDraft ? 'draft' : 'hd'}`}>{isDraft ? 'Preview 540p' : 'HD 1080p'}</span>}
       {label && <span className="duration">{label}</span>}
-      {download && <a className="poster-action" href={clip.url} download title={download} aria-label={`Download ${clip.hook || clip.title}`}>↓</a>}
+      {download && <a className="poster-action" href={src} download title={download} aria-label={`Download ${clip.hook || clip.title}`}>↓</a>}
       {children}
     </div>
-    <div className="clip-info"><h3>{clip.hook || clip.title}</h3><p>Score {clip.score}{label && ` · ${label}`}</p></div>
+    <div className="clip-info">
+      <h3>{clip.hook || clip.title}</h3>
+      <div className="clip-meta-row">
+        <p>Score {clip.score}{label && ` · ${label}`}</p>
+        {isDraft && onUpgrade && <button type="button" className="upgrade-chip" disabled={busy} onClick={onUpgrade}>↑ HD</button>}
+      </div>
+    </div>
   </article>
 }
 
-function Lightbox({ clips, index, select, close, editJob, saved }: {
+function Lightbox({ clips, index, select, close, editJob, saved, onUpgrade, busy }: {
   clips: Preview[]; index: number; select: (index: number) => void; close: () => void; editJob?: string; saved?: () => void
+  onUpgrade?: (clip: Preview) => void; busy?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [editing, setEditing] = useState(false)
@@ -238,6 +258,7 @@ function Lightbox({ clips, index, select, close, editJob, saved }: {
     return () => node.close()
   }, [])
   const move = (step: number) => select((index + step + clips.length) % clips.length)
+  const src = mediaSrc(clip)
   return <dialog ref={dialog} className={editing ? 'lightbox editing' : 'lightbox'} aria-labelledby="preview-title" onCancel={close}
     onClick={e => { if (e.target === dialog.current) close() }}
     onKeyDown={e => {
@@ -249,11 +270,12 @@ function Lightbox({ clips, index, select, close, editJob, saved }: {
     {editing && editJob ? <ClipEditor jobId={editJob} index={clip.index} variant={clip.variant ?? ''}
       back={() => setEditing(false)} saved={() => { close(); saved?.() }} /> :
     <div className="lightbox-content"><div className="lightbox-actions">
+      {clip.quality === 'draft' && onUpgrade && <button className="upgrade-btn" disabled={busy} onClick={() => { close(); onUpgrade(clip) }}>↑ Upgrade to 1080p HD</button>}
       {editJob && <button onClick={() => setEditing(true)}>Edit</button>}
       <button aria-label="Previous clip" disabled={clips.length < 2} onClick={() => move(-1)}>←</button>
       <button aria-label="Next clip" disabled={clips.length < 2} onClick={() => move(1)}>→</button>
       <button onClick={close} autoFocus>Close</button></div>
-      <video key={clip.url + clip.index} src={clip.start == null ? clip.url : `${clip.url}#t=${clip.start},${clip.end}`}
+      <video key={src + clip.index} src={src}
         controls autoPlay playsInline aria-label={clip.hook} />
       <h3 id="preview-title">{clip.hook || clip.title}</h3><p>{clip.reason}</p>
       {clip.start != null && clip.end != null && <small>{formatDuration(clip.start)} – {formatDuration(clip.end)}</small>}
@@ -266,7 +288,10 @@ function Lightbox({ clips, index, select, close, editJob, saved }: {
   </dialog>
 }
 
-export function Picker({ job, busy, choose, children, only, output }: { children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[], shown: number[]) => void; only?: number[]; output?: string }) {
+export function Picker({ job, busy, choose, children, only, output, quality, setQuality }: {
+  children?: ReactNode; job: Detail; busy: boolean; choose: (indices: number[], shown: number[]) => void; only?: number[]
+  output?: string; quality?: 'draft' | 'hd'; setQuality?: (q: 'draft' | 'hd') => void
+}) {
   const available = only ? job.candidates.filter(c => only.includes(c.index)) : job.candidates.filter(c => !job.clips.some(clip => clip.index === c.index))
   const firstNew = job.new_from ?? 1
   const moments = [...available.filter(c => c.index >= firstNew), ...available.filter(c => c.index < firstNew)]
@@ -279,6 +304,7 @@ export function Picker({ job, busy, choose, children, only, output }: { children
   const presets: [string, number][] = [
     ['Top 1', 1], ['Top 3', 3], [`AI pick (${recommended})`, recommended], ['All', moments.length],
   ]
+  const secPerClip = quality === 'draft' ? 5 : 16
   if (!moments.length) return <p>All available moments have been rendered.</p>
   return <section className="picker">
     <header className="pick-banner">
@@ -293,53 +319,67 @@ export function Picker({ job, busy, choose, children, only, output }: { children
     </Poster>)}</div>
     {current >= 0 && <Lightbox clips={previews} index={current}
       select={i => setPreview(previews[i].index)} close={() => setPreview(null)} />}
-    <div className="render-action"><button className="primary" disabled={busy || !selected.length}
-      onClick={() => choose(selected, moments.map(c => c.index))}>Make {selected.length} {selected.length === 1 ? 'clip' : 'clips'} →</button>
-      <span>{output && <>{output} · </>}≈ {formatDuration(90 * selected.length)}</span></div>
+    <div className="render-action">
+      <button className="primary" disabled={busy || !selected.length}
+        onClick={() => choose(selected, moments.map(c => c.index))}>
+        {quality === 'draft' ? `Preview ${selected.length}` : `Make ${selected.length}`} {selected.length === 1 ? 'clip' : 'clips'} →
+      </button>
+      {setQuality && <div className="quality-toggle" role="radiogroup" aria-label="Render quality">
+        <button type="button" className={quality === 'draft' ? 'chosen' : ''} disabled={busy} onClick={() => setQuality('draft')}>Preview 540p</button>
+        <button type="button" className={quality !== 'draft' ? 'chosen' : ''} disabled={busy} onClick={() => setQuality('hd')}>Full HD 1080p</button>
+      </div>}
+      <span>{output && <>{output} · </>}≈ {formatDuration(Math.max(4, Math.ceil(secPerClip * selected.length / (selected.length > 1 ? 1.8 : 1))))}</span>
+    </div>
   </section>
 }
 
-export function Results({ job, notice, refresh }: { job: Detail; notice: string; refresh: () => void }) {
+export function Results({ job, notice, refresh, onUpgrade, busy }: {
+  job: Detail; notice: string; refresh: () => void; onUpgrade?: (indices: number[], variant: string) => void; busy?: boolean
+}) {
   const [preview, setPreview] = useState<string | null>(null)
   const ratio: Record<string, string> = { vertical: 'Vertical 9:16', landscape: 'Landscape 16:9', square: 'Square 1:1' }
   const lang: Record<string, string> = { roman: 'Auto language', english: 'English', native: 'Native script', auto: 'Auto language' }
   const clips = [...job.clips].sort((a, b) => (a.variant ?? '').localeCompare(b.variant ?? '') || a.index - b.index)
   const groups = [...new Set(clips.map(c => c.variant ?? ''))]
+  const styleLabels: Record<string, string> = { bold: 'Viral Bold', clean: 'Editorial', pill: 'Soft Pill', kinetic: 'Kinetic', neon: 'Neon' }
   const label = (variant: string) => {
     const [format, style, captions] = variant ? variant.split('-') : [job.options?.format ?? 'vertical', job.options?.style ?? 'bold', job.options?.captions ?? 'roman']
     const editing = clips.find(c => (c.variant ?? '') === variant)?.editing
     const version = variant.match(/-edit(\d+)$/)?.[1]
-    return [version && `Edit ${version}`, ratio[format ?? ''] ?? format, style && style[0].toUpperCase() + style.slice(1), lang[captions ?? ''] ?? captions, editing?.brand, editing?.effects, editing && `Music ${editing.music}`].filter(Boolean).join(' · ')
+    return [version && `Edit ${version}`, ratio[format ?? ''] ?? format, style && (styleLabels[style] ?? style[0].toUpperCase() + style.slice(1)), lang[captions ?? ''] ?? captions, editing?.brand, editing?.effects, editing && (editing.music === 'off' ? 'Clean audio' : `Music ${editing.music}`)].filter(Boolean).join(' · ')
   }
   const editNumber = job.active_edit?.match(/-edit(\d+)$/)?.[1]
   const current = clips.findIndex(c => c.url === preview)
   const rendering = job.status === 'rendering'
+  const canModify = ['done', 'cancelled', 'error'].includes(job.status)
   const latest = (index: number) => [...job.progress].reverse()
     .find(e => e.clip === index && (!job.active_edit || e.variant === job.active_edit))
-  const pending = rendering ? (job.selected ?? []).filter(i => !latest(i)?.result) : []
+  const pending = rendering ? (job.selected ?? []).filter(i => job.active_upgrade ? true : !latest(i)?.result) : []
   const card = (clip: Detail['clips'][number]) => {
     const candidate = job.candidates.find(c => c.index === clip.index)
-    return <Poster jobId={job.id} key={clip.url} clip={{ ...clip, duration: clip.duration ?? candidate?.duration }}
-      midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download={notice} />
+    return <Poster jobId={job.id} key={clip.url + (clip.version ?? '')} clip={{ ...clip, duration: clip.duration ?? candidate?.duration }}
+      midpoint={candidate && (candidate.start + candidate.end) / 2} open={() => setPreview(clip.url)} download={notice}
+      busy={busy} onUpgrade={canModify && onUpgrade ? () => onUpgrade([clip.index], clip.variant ?? '') : undefined} />
   }
   return <section className="results">
-    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{pending.length > 0 && ` + ${pending.length} in progress`}</span></h2></div>
+    <div className="section-heading"><h2>Clips <span className="counter">{job.clips.length}{pending.length > 0 && ` + ${pending.length} ${job.active_upgrade ? 'upgrading' : 'in progress'}`}</span></h2></div>
     {!clips.length && !pending.length && <p className="muted">{job.status === 'done' ? job.progress[job.progress.length - 1]?.message ?? 'No finished clips.' : 'No finished clips.'}</p>}
     {groups.map(variant => <div className="clip-group" key={variant || 'original'}>
       {groups.length > 1 && <h3 className="group-title">{label(variant)}</h3>}
       <div className="clip-grid">{clips.filter(c => (c.variant ?? '') === variant).map(card)}</div>
     </div>)}
-    {pending.length > 0 && <div className="clip-group"><h3 className="group-title">In progress</h3><div className="clip-grid">{pending.map(index => {
+    {pending.length > 0 && <div className="clip-group"><h3 className="group-title">{job.active_upgrade ? 'Upgrading to 1080p HD' : 'In progress'}</h3><div className="clip-grid">{pending.map(index => {
       const candidate = job.candidates.find(c => c.index === index)
       const event = latest(index)
       const pct = event?.clip_pct ?? 0
       return <article className="clip-card" key={`pending-${index}`}>
-        <div className="skeleton"><span>{event?.stage === 'render' ? `Rendering · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
+        <div className="skeleton"><span>{event?.stage === 'render' ? `${job.active_upgrade ? 'Upgrading HD' : 'Rendering'} · ${pct}%` : event ? 'Editing' : 'Waiting to render'}</span>
           <ProgressBar label={`Render progress for clip ${index}`} value={pct} moving={event?.stage === 'render'} /></div>
         <div className="clip-info"><h3>{candidate?.hook || candidate?.title || `Clip ${index}`}</h3>{editNumber && <p>Edit {editNumber}</p>}</div></article>
     })}</div></div>}
-    {current >= 0 && <Lightbox clips={clips} index={current} saved={refresh}
-      editJob={['done', 'cancelled', 'error'].includes(job.status) ? job.id : undefined}
+    {current >= 0 && <Lightbox clips={clips} index={current} saved={refresh} busy={busy}
+      editJob={canModify ? job.id : undefined}
+      onUpgrade={canModify && onUpgrade ? clip => onUpgrade([clip.index], clip.variant ?? '') : undefined}
       select={i => setPreview(clips[i]?.url ?? null)} close={() => setPreview(null)} />}
   </section>
 }

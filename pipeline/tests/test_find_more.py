@@ -64,8 +64,15 @@ class FindMoreTest(unittest.TestCase):
 
             def claude(prompt: str, schema: dict, model: str, **kwargs: int) -> dict:
                 fields = schema["properties"]
-                if "clips" in fields or "keep" in fields:
+                if "clips" in fields or "keep" in fields or "reviews" in fields:
                     self.assertIn("Target about 20–45 s, but natural boundaries win", prompt)
+                if "reviews" in fields:
+                    self.assertEqual(model, "sonnet")
+                    items = []
+                    for match in re.finditer(r"CANDIDATE (\d+) \(([\d.]+) to ([\d.]+) seconds\)", prompt):
+                        items.append({"id": int(match[1]), "keep": True, "boundary_reason": "Opening to payoff.",
+                                      "start": float(match[2]), "end": float(match[3])})
+                    return {"reviews": items}
                 if "keep" in fields:
                     self.assertIn("boundary_reason", schema["required"])
                     bounds = re.search(r"candidate \(([\d.]+) to ([\d.]+) seconds\)", prompt)
@@ -96,7 +103,7 @@ class FindMoreTest(unittest.TestCase):
 
             initial = run("--select-only", source=src)
             self.assertEqual((len(initial["candidates"]), initial["reserve_count"]), (10, 15))
-            self.assertEqual(ask.call_count, 26)
+            self.assertEqual(ask.call_count, 6)  # 1 selection + 5 batched reviews (5 candidates each)
             self.assertEqual(len(json.loads((job / "moment_map.json").read_text())["sections"]), 30)
             original = json.loads(snapshot.read_text())["clips"]
             transcribe = self.enterContext(patch.object(cli.transcribe, "transcribe", wraps=cli.transcribe.transcribe))
@@ -107,7 +114,7 @@ class FindMoreTest(unittest.TestCase):
             self.assertEqual(found["reserve_count"], 15)
             self.assertEqual(len(found["candidates"]), 11)
             self.assertEqual(len(search_prompts), 1)
-            self.assertEqual(ask.call_count, 28)
+            self.assertEqual(ask.call_count, 8)
             run(*followup, "--request-id", "search")
             first_page = run("--show-more", "--request-id", "page1")
             retry = run("--show-more", "--request-id", "page1")
@@ -115,7 +122,7 @@ class FindMoreTest(unittest.TestCase):
             self.assertEqual(len(first_page["candidates"]), 21)
             final_page = run("--show-more")
             self.assertEqual((len(final_page["candidates"]), final_page["reserve_count"]), (26, 0))
-            self.assertEqual(ask.call_count, 28)
+            self.assertEqual(ask.call_count, 8)
             self.assertEqual(json.loads(snapshot.read_text())["clips"][:10], original)
             probe.assert_not_called()
             transcribe.assert_not_called()
@@ -125,7 +132,7 @@ class FindMoreTest(unittest.TestCase):
             separate = run("--select-only", "--selection-file", str(other / "clips.json"), source=src)
             self.assertEqual(separate["candidates"], initial["candidates"])
             self.assertEqual(separate["reserve_count"], 15)
-            self.assertEqual(ask.call_count, 28)
+            self.assertEqual(ask.call_count, 8)
             with patch.object(cli, "render") as render:
                 with patch.object(sys, "argv", ["clipforge", str(src), "--only", "11,26"]):
                     cli.main()
@@ -140,4 +147,4 @@ class FindMoreTest(unittest.TestCase):
             empty = run(*followup)
             self.assertIn("No additional", empty["message"])
             self.assertEqual(len(empty["candidates"]), 11)
-            self.assertEqual(ask.call_count, 32)  # one map, two searches, one editor
+            self.assertEqual(ask.call_count, 12)  # one map, two searches, one editor

@@ -17,7 +17,7 @@ export function originalFile(id: string, file: File) {
   } catch { return true }
 }
 
-export async function prepareUpload(file: File, options: Record<string, string>, chat: File | null) {
+export async function prepareUpload(file: File, options: Record<string, string | boolean>, chat: File | null) {
   const saved = savedUpload(file)
   if (saved) {
     const response = await fetch('/api/uploads/' + encodeURIComponent(saved))

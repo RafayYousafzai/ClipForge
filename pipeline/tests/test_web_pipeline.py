@@ -61,7 +61,7 @@ class WebPipelineTest(unittest.TestCase):
 
     def test_download_reuses_mp4(self) -> None:
         def download(command: list[str], **kwargs: object) -> None:
-            self.assertIn("[height<=1080]", command[command.index("-f") + 1])
+            self.assertIn("[height<=2160]", command[command.index("-f") + 1])
             self.assertEqual(command[-2:], ["--", "https://example.org/video"])
             Path(command[command.index("-o") + 1].replace("%(ext)s", "mp4")).write_bytes(b"video")
 
@@ -101,6 +101,11 @@ class WebPipelineTest(unittest.TestCase):
         poster = self.enterContext(patch.object(cli.media, "write_poster"))
         self.enterContext(patch.object(cli.reframe, "track", return_value={}))
         def movie(command: list[str], on_progress: Callable[[int], None]) -> None:
+            self.assertIn("--image-format=jpeg", command)
+            self.assertIn("--hardware-acceleration=if-possible", command)
+            self.assertIn("--pixel-format=yuv420p", command)
+            self.assertIn("--color-space=bt709", command)
+            self.assertTrue(any(arg.startswith("--video-bitrate=") for arg in command))
             on_progress(50)
             Path(command[4]).write_bytes(b"movie")
 
@@ -260,3 +265,40 @@ class WebPipelineTest(unittest.TestCase):
         error = json.loads(events.read_text().splitlines()[-1])
         self.assertEqual(error["stage"], "error")
         self.assertIn("does not exist", error["message"])
+
+    def test_persistent_bundle_reused_across_runs(self) -> None:
+        render_dir = cli.RENDER_DIR
+        (render_dir / "src").mkdir(parents=True)
+        (render_dir / "src/index.ts").write_text("export const v = 1;")
+        (render_dir / "public/fonts").mkdir(parents=True)
+        (render_dir / "public/sfx").mkdir(parents=True)
+        remotion = render_dir / "node_modules/.bin/remotion"
+        remotion.parent.mkdir(parents=True)
+        remotion.write_text("#!/bin/sh\n")
+
+        def fake_bundle(cmd: list[str], **kwargs: object) -> Mock:
+            out = Path(next(x.removeprefix("--out-dir=") for x in cmd if x.startswith("--out-dir=")))
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "index.html").write_text("<html></html>")
+            (out / "bundle.js").write_text("console.log(1)")
+            return Mock(returncode=0, stdout="")
+
+        run1 = self.root / "pub/job1/r1"
+        run2 = self.root / "pub/job1/r2"
+        scratch1, scratch2 = self.root / "s1", self.root / "s2"
+        for d in (run1, run2, scratch1, scratch2):
+            d.mkdir(parents=True)
+        with patch.object(cli.subprocess, "run", side_effect=fake_bundle) as call:
+            e1_str, pub1 = cli.ensure_bundle(str(remotion), scratch1, run1)
+            e2_str, pub2 = cli.ensure_bundle(str(remotion), scratch2, run2)
+            e1, e2 = Path(e1_str), Path(e2_str)
+            self.assertEqual(call.call_count, 1)
+            self.assertTrue((e1 / "index.html").is_file() and not (e1 / "index.html").is_symlink())
+            self.assertTrue((e2 / "bundle.js").is_file() and not (e2 / "bundle.js").is_symlink())
+            self.assertEqual(pub2, e2 / "public/jobs/job1/r2")
+            # Modifying render/src invalidates the hash and rebuilds once.
+            (render_dir / "src/index.ts").write_text("export const v = 2;")
+            scratch3 = self.root / "s3"
+            scratch3.mkdir()
+            cli.ensure_bundle(str(remotion), scratch3, run2)
+            self.assertEqual(call.call_count, 2)

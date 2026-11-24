@@ -33,10 +33,14 @@ SCHEMA = {
                     "start": {"type": "number", "description": "absolute source seconds at the beginning of the clip"},
                     "end": {"type": "number", "description": "absolute source seconds at the end of the clip"},
                     "title": {"type": "string", "description": "short file-friendly title"},
-                    "hook": {"type": "string", "description": "on-screen hook text, max 7 words, punchy"},
+                    "hook": {"type": "string", "description": "curiosity-gap on-screen hook text, max 7 words, NEVER spoil the punchline"},
+                    "hook_highlight": {
+                        "type": "array", "items": {"type": "string"}, "maxItems": 2,
+                        "description": "1-2 literal power words from hook to highlight in accent color",
+                    },
                     "emphasis": {
                         "type": "array", "items": {"type": "string"},
-                        "description": "literal words from the clip worth visually emphasising",
+                        "description": "single literal words from the clip worth visually emphasising",
                     },
                     "emoji_moments": {"type": "array", "maxItems": 4,
                                      "items": {"type": "object", "properties": {
@@ -72,7 +76,8 @@ if only fewer moments are genuinely great, return fewer.
 
 Rules for a great clip:
 - {length_guidance}
-- The first 3 seconds must hook: a bold claim, a question, a surprising fact, tension or a story opening.
+- The first 3 seconds must hook immediately: a bold claim, tension, provocative question, surprising fact, or action in progress. Avoid slow preambles.
+- Hook text MUST create a curiosity gap (open loop) — NEVER spoil the punchline, twist, or outcome in the hook!
 - Fully self-contained: a viewer with zero context understands it. No dangling "as I said earlier".
 - Has a payoff: an insight, punchline, answer or emotional peak. End right after the payoff.
 - Start at the beginning of a sentence; end at the end of a sentence.
@@ -89,8 +94,8 @@ Independently recommend the ideal number of clips and strongest vibe for this ma
 in suggested, and explain why in one short sentence.
 
 For each clip give: start, end (seconds, taken from the transcript timing), a short title,
-an on-screen hook (max 7 words, can rephrase for punch), 5-12 emphasis words that literally
-appear in the clip, a virality score 1-100, and a one-line reason.
+a curiosity-gap on-screen hook (max 7 words, never spoil the ending), hook_highlight (1-2 literal power words from the hook to highlight),
+5-12 single emphasis words that literally appear in the clip, a virality score 1-100, and a one-line reason.
 
 TRANSCRIPT:
 {transcript}
@@ -125,8 +130,9 @@ A mostly non-verbal clip can be excellent when hype is high. Use the timed evide
 to find the action. Start a few seconds before it builds, end right after the reaction.
 Suggested context windows are guides. Avoid overlapping clips.
 {length_guidance}
-Use absolute source seconds, a short title, a hook of at most seven words, a score (1–100)
-and a one-line reason. Give literal emphasis words and emoji beats only when present.
+Use absolute source seconds, a short title, a curiosity-gap hook of at most seven words (never spoil the ending),
+hook_highlight (1-2 power words from the hook), a score (1–100) and a one-line reason.
+Give single literal emphasis words and emoji beats only when present.
 Give absolute reaction_moments or an empty list. Recommend a count and gaming vibe.
 {language_guidance}
 {vibe_guidance}
@@ -140,16 +146,21 @@ def build_moment_map(words: list[dict], *, gaming: bool = False, duration: float
                      peaks: list[dict] | None = None) -> list[dict]:
     bounds = sections(words, duration if gaming else None)
     schema = {"type": "object", "properties": {"moment_map": section_schema(gaming)}, "required": ["moment_map"]}
-    mapped = []
     batch_size = 17 if gaming else max(1, len(bounds))
-    for offset in range(0, len(bounds), batch_size):
-        batch = bounds[offset:offset + batch_size]
+    batches = [bounds[offset:offset + batch_size] for offset in range(0, len(bounds), batch_size)]
+
+    def map_batch(batch: list[dict]) -> list[dict]:
         lo, hi = batch[0]["start"], batch[-1]["end"]
         excerpt = [w for w in words if lo <= w["start"] < hi]
         request = map_request(batch) + "\n" + marked_transcript(excerpt, [], lo, hi, peaks, 12000 if gaming else None)
         result = ask_claude(request, schema, "sonnet")
-        mapped.extend(scored_sections(batch, result["moment_map"], gaming))
-    return mapped
+        return scored_sections(batch, result["moment_map"], gaming)
+
+    if len(batches) <= 1:
+        return [item for batch in batches for item in map_batch(batch)]
+    with ThreadPoolExecutor(max_workers=min(5, len(batches))) as pool:
+        parts = list(pool.map(map_batch, batches))
+    return [item for part in parts for item in part]
 
 
 def marked_transcript(words: list[dict], reactions: list[Reaction], lo: float, hi: float,
@@ -225,6 +236,30 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
         cache = cache / hashlib.sha256(settings.encode()).hexdigest()[:16]
         cache.mkdir(parents=True, exist_ok=True)
 
+    def _validate_edit(pick: dict, edit: dict, lo: float, hi: float, path: Path | None) -> dict | None:
+        reason = edit["boundary_reason"].strip()
+        if not reason:
+            raise ValueError("Missing boundary reason")
+        if edit["keep"] is False:
+            print(f"{pick['title']} rejected, boundary_reason: {reason}", flush=True)
+            if path:
+                save_json(path, {})
+            return None
+        if edit["keep"] is not True or not lo <= edit["start"] < edit["end"] <= hi:
+            raise ValueError("Invalid editor response")
+        teaser = edit.get("teaser") if cold_open else None
+        if teaser is not None and not edit["start"] <= teaser["start"] < teaser["end"] <= edit["end"]:
+            raise ValueError("Invalid teaser interval")
+        print(f"{pick['title']} [{edit['start']:g}–{edit['end']:g}s] boundary_reason: {reason}", flush=True)
+        decision = {"boundary_reason": reason, "start": edit["start"], "end": edit["end"], "teaser": teaser}
+        if path:
+            save_json(path, decision)
+        return {**pick, **decision}
+
+    guidance = ("Keep the action buildup, including non-verbal gameplay. End right after the reaction. "
+                if gaming else "Start on the first line that hooks. Drop setup the viewer doesn't need. "
+                "End right after the payoff, about 0.5–1.5s into any audience reaction. ")
+
     def review(pick: dict) -> dict | None:
         path = cache / f"{float(pick['start'])}_{float(pick['end'])}.json" if cache else None
         if path and path.is_file():
@@ -232,9 +267,6 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
             return {**pick, **decision} if decision else None
         lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
         context = [w for w in words if lo <= w["start"] < hi]
-        guidance = ("Keep the action buildup, including non-verbal gameplay. End right after the reaction. "
-                    if gaming else "Start on the first line that hooks. Drop setup the viewer doesn't need. "
-                    "End right after the payoff, about 0.5–1.5s into any audience reaction. ")
         prompt = (f"Tighten this candidate ({pick['start']} to {pick['end']} seconds): {pick['title']}. "
                   f"{guidance}"
                   f"{length_guidance(min_len, max_len)} Explain why the story starts and ends there in boundary_reason. "
@@ -244,24 +276,7 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
         for attempt in range(2):
             try:
                 edit = ask_claude(prompt, schema, model, timeout=180)
-                reason = edit["boundary_reason"].strip()
-                if not reason:
-                    raise ValueError("Missing boundary reason")
-                if edit["keep"] is False:
-                    print(f"{pick['title']} rejected, boundary_reason: {reason}", flush=True)
-                    if path:
-                        save_json(path, {})
-                    return None
-                if edit["keep"] is not True or not lo <= edit["start"] < edit["end"] <= hi:
-                    raise ValueError("Invalid editor response")
-                teaser = edit.get("teaser") if cold_open else None
-                if teaser is not None and not edit["start"] <= teaser["start"] < teaser["end"] <= edit["end"]:
-                    raise ValueError("Invalid teaser interval")
-                print(f"{pick['title']} [{edit['start']:g}–{edit['end']:g}s] boundary_reason: {reason}", flush=True)
-                decision = {"boundary_reason": reason, "start": edit["start"], "end": edit["end"], "teaser": teaser}
-                if path:
-                    save_json(path, decision)
-                return {**pick, **decision}
+                return _validate_edit(pick, edit, lo, hi, path)
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 if attempt:
                     reason = "Editor unavailable. Kept the original selection boundaries."
@@ -270,14 +285,87 @@ def review_clips(candidates: list[dict], words: list[dict], reactions: list[Reac
 
     total = len(candidates)
     reviewed: list[dict | None] = [None] * total
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        if total and on_progress:
-            on_progress(1, total)
-        pending = {pool.submit(review, pick): i for i, pick in enumerate(candidates)}
-        for done, future in enumerate(as_completed(pending), 1):
-            reviewed[pending[future]] = future.result()
+    if not total:
+        return []
+
+    # Separate disk cache hits first; batch large uncached sets (5/prompt) into 1 concurrent wave.
+    uncached: list[tuple[int, dict]] = []
+    done = 0
+    if on_progress:
+        on_progress(1, total)
+    for idx, pick in enumerate(candidates):
+        path = cache / f"{float(pick['start'])}_{float(pick['end'])}.json" if cache else None
+        if path and path.is_file():
+            decision = json.loads(path.read_text())
+            reviewed[idx] = {**pick, **decision} if decision else None
+            done += 1
             if done < total and on_progress:
                 on_progress(done + 1, total)
+        else:
+            uncached.append((idx, pick))
+
+    if len(uncached) < 8:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            pending = {pool.submit(review, pick): idx for idx, pick in uncached}
+            for future in as_completed(pending):
+                reviewed[pending[future]] = future.result()
+                done += 1
+                if done < total and on_progress:
+                    on_progress(done + 1, total)
+        return [pick for pick in reviewed if pick is not None]
+
+    batch_item = {"type": "object", "properties": {"id": {"type": "integer"}, **properties},
+                  "required": ["id", *properties]}
+    batch_schema = {"type": "object", "properties": {"reviews": {"type": "array", "items": batch_item}},
+                    "required": ["reviews"]}
+    batches = [uncached[i:i + 5] for i in range(0, len(uncached), 5)]
+
+    def review_batch(group: list[tuple[int, dict]]) -> list[tuple[int, dict | None]]:
+        sections_txt = []
+        bounds_map: dict[int, tuple[int, dict, float, float, Path | None]] = {}
+        for local_id, (orig_idx, pick) in enumerate(group):
+            lo, hi = max(0, pick["start"] - 20), pick["end"] + 20
+            context = [w for w in words if lo <= w["start"] < hi]
+            path = cache / f"{float(pick['start'])}_{float(pick['end'])}.json" if cache else None
+            bounds_map[local_id] = (orig_idx, pick, lo, hi, path)
+            sections_txt.append(
+                f"=== CANDIDATE {local_id} ({pick['start']} to {pick['end']} seconds): {pick['title']} ===\n"
+                + marked_transcript(context, reactions, lo, hi, peaks, 3500 if gaming else None)
+            )
+        prompt = (f"Tighten each of the {len(group)} candidates below independently. {guidance}"
+                  f"{length_guidance(min_len, max_len)} For every candidate id 0..{len(group) - 1}, explain why the "
+                  "story starts and ends there in boundary_reason, return absolute source seconds for start and end, "
+                  f"and keep=true only if the clip is genuinely great. {teaser_request}\n\n"
+                  + "\n\n".join(sections_txt))
+        resolved: dict[int, dict | None] = {}
+        try:
+            response = ask_claude(prompt, batch_schema, model, timeout=240)
+            by_id = {item["id"]: item for item in response.get("reviews", []) if isinstance(item, dict) and "id" in item}
+            for local_id, (orig_idx, pick, lo, hi, path) in bounds_map.items():
+                if local_id in by_id:
+                    try:
+                        resolved[orig_idx] = _validate_edit(pick, by_id[local_id], lo, hi, path)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        pass
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        # Fall back to individual review for any candidate that failed batch validation.
+        out: list[tuple[int, dict | None]] = []
+        for _, (orig_idx, pick, _, _, _) in bounds_map.items():
+            if orig_idx in resolved:
+                out.append((orig_idx, resolved[orig_idx]))
+            else:
+                out.append((orig_idx, review(pick)))
+        return out
+
+    with ThreadPoolExecutor(max_workers=min(5, len(batches))) as pool:
+        pending_batches = [pool.submit(review_batch, group) for group in batches]
+        for future in as_completed(pending_batches):
+            for orig_idx, item in future.result():
+                reviewed[orig_idx] = item
+                done += 1
+                if done < total and on_progress:
+                    on_progress(done + 1, total)
     return [pick for pick in reviewed if pick is not None]
 
 
@@ -311,6 +399,9 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
     if gaming:
         suggestion_schema = {**SUGGESTION, "properties": {**SUGGESTION["properties"],
                              "vibe": {"type": "string", "enum": list(GAMING_VIBES[1:])}}}
+    # Prepare all window prompts deterministically, then execute multi-window Claude calls in parallel.
+    tasks: list[tuple[str, dict, list[dict], float, float, int]] = []
+    empty_sections: list[dict] = []
     for window, lo, hi in windows:
         if not window and not gaming:
             continue
@@ -335,12 +426,13 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
         if preference:
             prompt += "\n" + preference
         bounds = [s for s in unmapped if lo <= s["start"] and s["end"] <= hi]
+        if bounds:
+            unmapped = [s for s in unmapped if s not in bounds]
         if gaming and not transcript.strip():
             if moment_map is not None:
                 for b in bounds:
-                    moment_map.append({**b, "scores": dict.fromkeys(GAMING_VIBES[1:], 0),
-                                       "summary": "No detected activity"})
-                unmapped = [s for s in unmapped if s not in bounds]
+                    empty_sections.append({**b, "scores": dict.fromkeys(GAMING_VIBES[1:], 0),
+                                           "summary": "No detected activity"})
             continue
         schema = {**SCHEMA, "properties": {**SCHEMA["properties"], "suggested": suggestion_schema}}
         if bounds:
@@ -349,10 +441,21 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
             prompt += "\n" + map_request(bounds)
         if excerpts is not None:
             prompt += "\nEach clip must fit within a single supplied SECTION. Return [] if none fit."
-        result = ask_claude(prompt, schema, model)
+        tasks.append((prompt, schema, bounds, lo, hi, per_window))
+    if unmapped:
+        raise ValueError("Incomplete moment map.")
+
+    if len(tasks) <= 1:
+        responses = [ask_claude(t[0], t[1], model) for t in tasks]
+    else:
+        with ThreadPoolExecutor(max_workers=min(5, len(tasks))) as pool:
+            responses = list(pool.map(lambda t: ask_claude(t[0], t[1], model), tasks))
+
+    if moment_map is not None and empty_sections:
+        moment_map.extend(empty_sections)
+    for (_, _, bounds, lo, hi, per_window), result in zip(tasks, responses, strict=True):
         if bounds and moment_map is not None:
             moment_map.extend(scored_sections(bounds, result["moment_map"], gaming))
-            unmapped = [s for s in unmapped if s not in bounds]
         candidates = result["clips"]
         if gaming:
             candidates = [p for p in candidates if lo <= p["start"] < p["end"] <= min(hi, end)]
@@ -360,8 +463,8 @@ def select_clips(words: list[dict], n: int | None, min_len: int, max_len: int,
         picks.extend(candidates)
         if suggested is not None:
             recommendations.append(result["suggested"])
-    if unmapped:
-        raise ValueError("Incomplete moment map.")
+    if moment_map is not None and len(moment_map) > 1:
+        moment_map.sort(key=lambda s: s["start"])
     if gaming and len(windows) > 1 and picks:
         # The final editor sees only compact nominations across all windows.
         rows = [[i, p["start"], p["end"], p["title"][:64], p["reason"][:100], p["score"]]

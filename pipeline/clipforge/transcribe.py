@@ -54,7 +54,7 @@ def resolve_language(audio: Path | Callable[[], Path], cache: Path) -> tuple[str
             return decision["language"], decision["mixed"]
 
     window = 30 * 16000
-    hi_wins = informative = 0
+    hi_wins = informative = en_clean = 0
     with wave.open(str(audio() if callable(audio) else audio), "rb") as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM16 audio")
@@ -66,11 +66,16 @@ def resolve_language(audio: Path | Callable[[], Path], cache: Path) -> tuple[str
             english = decode_score(samples, "en")
             hindi = decode_score(samples, "hi")
             if hindi == float("-inf"):
-                continue  # Hindi decode was a hallucination: this window says nothing about Hindi
-            informative += 1
-            # Hindi must clearly beat English; ties and near-ties go to English.
-            if hindi > english + 0.15:
-                hi_wins += 1
+                if english >= -0.45:
+                    en_clean += 1
+            else:
+                informative += 1
+                # Hindi must clearly beat English; ties and near-ties go to English.
+                if hindi > english + 0.15:
+                    hi_wins += 1
+            # After 2 windows, if English won both decisively, quarter 3 cannot flip the vote.
+            if quarter == 2 and hi_wins == 0 and (informative == 2 or en_clean == 2):
+                break
 
     language = "hi" if informative and hi_wins * 2 >= informative else "en"
     mixed = language == "hi" and hi_wins < informative

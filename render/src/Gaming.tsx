@@ -22,6 +22,32 @@ function StackVideo({panels, src, width, height}: {panels: Panel[]; src: string;
   </>;
 }
 
+// Single-decode blurred backdrop + crisp foreground for letterboxed gameplay views.
+function ContainBackdropVideo({src, sw, sh, width, height, viewport, left, top, vw, vh}: {
+  src: string; sw: number; sh: number; width: number; height: number;
+  viewport: Box; left: number; top: number; vw: number; vh: number;
+}) {
+  const bg = useRef<HTMLCanvasElement>(null);
+  const bw = Math.max(64, Math.round(width / 6));
+  const bh = Math.max(64, Math.round(height / 6));
+  const paint = useCallback((frame: CanvasImageSource) => {
+    const ctx = bg.current?.getContext('2d');
+    if (!ctx || (frame instanceof HTMLVideoElement && frame.readyState < 2)) return;
+    const cover = Math.max(bw / sw, bh / sh);
+    const dw = sw * cover, dh = sh * cover;
+    ctx.drawImage(frame, (bw - dw) / 2, (bh - dh) / 2, dw, dh);
+  }, [bw, bh, sw, sh]);
+  return <>
+    <canvas ref={bg} width={bw} height={bh} style={{
+      position: 'absolute', width, height, filter: 'blur(9px)', transform: 'scale(1.12)',
+    }}/>
+    <div style={{position: 'absolute', left: viewport[0], top: viewport[1], width: viewport[2], height: viewport[3], overflow: 'hidden'}}>
+      <OffthreadVideo muted src={src} onVideoFrame={paint}
+        style={{position: 'absolute', left, top, width: vw, height: vh, maxWidth: 'none'}}/>
+    </div>
+  </>;
+}
+
 export function gamingView(shot: Segment, src: string, sw: number, sh: number,
   width: number, height: number, focus: number, impactAge: number, openingFaces: Box[], power = 1) {
   const faces: Band[] = [];
@@ -33,7 +59,7 @@ export function gamingView(shot: Segment, src: string, sw: number, sh: number,
   const stackPanels: Panel[] = [];
 
   // Convert a source rectangle into a clipped panel and project its visible face into output pixels.
-  function draw(key: string, viewport: Box, region: Box, cx: number, cy: number, rounded = false) {
+  function draw(key: string, viewport: Box, region: Box, cx: number, cy: number, rounded = false, withBackdrop = false) {
     const [left, top, w, h] = viewport;
     const [rx, ry, rw, rh] = region;
     const impact = key === 'game' ? Math.max(0, 1 - impactAge / 12) * power : 0;
@@ -50,6 +76,11 @@ export function gamingView(shot: Segment, src: string, sw: number, sh: number,
       stackPanels.push({source: [-x / scale, -y / scale, w / scale, h / scale], viewport});
       return;
     }
+    if (withBackdrop) {
+      layers.push(<ContainBackdropVideo key={key} src={src} sw={sw} sh={sh} width={width} height={height}
+        viewport={viewport} left={x} top={y} vw={vw} vh={vh}/>);
+      return;
+    }
     layers.push(<div key={key} style={{position: 'absolute', left, top, width: w, height: h,
       overflow: 'hidden', borderRadius: rounded ? 18 : 0, boxShadow: rounded ? '0 2px 12px #000a' : undefined}}>
       <OffthreadVideo muted src={src} style={{position: 'absolute', left: x, top: y, width: vw, height: vh, maxWidth: 'none'}}/>
@@ -63,11 +94,8 @@ export function gamingView(shot: Segment, src: string, sw: number, sh: number,
   const game: Box = contain
     ? [(width - sw * fit) / 2, (height - sh * fit) / 2, sw * fit, sh * fit]
     : [0, divider, width, gameHeight];
-  if (contain && (game[0] > 1 || game[1] > 1)) {
-    layers.push(<OffthreadVideo key="back" muted src={src} style={{position: 'absolute', width, height,
-      objectFit: 'cover', filter: 'blur(36px)', transform: 'scale(1.12)'}}/>);
-  }
-  draw('game', game, [0, 0, 1, 1], focus, .5);
+  const needsBackdrop = contain && (game[0] > 1 || game[1] > 1);
+  draw('game', game, [0, 0, 1, 1], focus, .5, false, needsBackdrop);
 
   if (cam && face) {
     const [x, y, w, h] = cam;
