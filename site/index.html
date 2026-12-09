@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClipForge — Long videos in. Viral vertical clips out.</title>
+<meta name="description" content="ClipForge turns podcasts, streams, interviews and gaming videos into captioned, high-retention 9:16 Reels, TikToks and Shorts. Fully automatic, runs locally on your Apple Silicon Mac.">
+<meta property="og:title" content="ClipForge — Long videos in. Viral vertical clips out.">
+<meta property="og:description" content="AI clip finder, face-tracking reframe, trendy captions, hooks and broadcast-grade audio. Local, private, open source.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#0b0b10">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23ff3d6e'/><path d='M12 9l12 7-12 7z' fill='white'/></svg>">
+<style>
+:root{--bg:#0b0b10;--panel:#14141c;--line:#262633;--text:#f3f3f7;--mute:#9a9aae;--hot:#ff3d6e;--lime:#c6ff3d;--cyan:#3de0ff}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:16px/1.6 ui-sans-serif,-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1160px;margin:0 auto;padding:0 24px}
+nav{position:sticky;top:0;z-index:10;backdrop-filter:blur(14px);background:rgba(11,11,16,.72);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.02em;font-size:19px}
+.logo i{width:28px;height:28px;border-radius:8px;background:var(--hot);display:grid;place-items:center;font-style:normal;font-size:12px}
+nav .links{display:flex;gap:28px;font-size:14px;color:var(--mute)}
+nav .links a:hover{color:var(--text)}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 20px;border-radius:999px;font-weight:700;font-size:15px;transition:transform .15s,box-shadow .15s}
+.btn:hover{transform:translateY(-2px)}
+.btn.primary{background:var(--hot);color:#fff;box-shadow:0 10px 40px -10px var(--hot)}
+.btn.ghost{border:1px solid var(--line);background:var(--panel)}
+.btn.sm{padding:8px 16px;font-size:14px}
+header.hero{position:relative;padding:96px 0 80px}
+header.hero:before{content:"";position:absolute;inset:-200px 0 auto;height:700px;background:radial-gradient(600px 300px at 20% 30%,rgba(255,61,110,.22),transparent 70%),radial-gradient(500px 300px at 85% 20%,rgba(61,224,255,.14),transparent 70%);pointer-events:none}
+.hero .wrap{position:relative;display:grid;grid-template-columns:1.15fr .85fr;gap:56px;align-items:center}
+.pill{display:inline-flex;gap:8px;align-items:center;padding:6px 14px;border:1px solid var(--line);border-radius:999px;font-size:13px;color:var(--mute);background:var(--panel)}
+.pill b{color:var(--lime);font-weight:700}
+h1{font-size:clamp(44px,6.4vw,82px);line-height:.98;letter-spacing:-.045em;font-weight:900;margin:22px 0}
+h1 em{font-style:normal;background:linear-gradient(90deg,var(--hot),#ff8a3d 60%,var(--lime));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:19px;color:var(--mute);max-width:560px}
+.cta{display:flex;gap:12px;margin-top:32px;flex-wrap:wrap}
+.cmd{margin-top:28px;font:14px ui-monospace,"SF Mono",Menlo,monospace;color:var(--mute);background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 18px;display:inline-block}
+.cmd span{color:var(--lime)}
+/* phone mock */
+.phones{position:relative;height:560px}
+.phone{position:absolute;width:250px;aspect-ratio:9/16;border-radius:30px;border:6px solid #22222c;overflow:hidden;box-shadow:0 40px 80px -30px rgba(0,0,0,.8)}
+.phone.a{left:0;top:40px;transform:rotate(-7deg);background:linear-gradient(160deg,#3a1f5c,#120b1f)}
+.phone.b{right:0;top:0;transform:rotate(5deg);background:linear-gradient(160deg,#0f3a3a,#081414);z-index:2}
+.phone .face{position:absolute;left:50%;top:28%;width:110px;height:110px;margin-left:-55px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#ffd2b0,#b27352);opacity:.9}
+.phone .body{position:absolute;left:50%;top:48%;width:190px;height:220px;margin-left:-95px;border-radius:90px 90px 0 0;background:#1d1d29}
+.phone .game{position:absolute;inset:0 0 auto;height:55%;background:repeating-linear-gradient(115deg,#1e3d2b 0 18px,#244a33 18px 36px)}
+.phone .cam{position:absolute;left:0;right:0;bottom:0;height:45%;background:linear-gradient(#2a1830,#14101c)}
+.phone .cam .face{top:18%;width:80px;height:80px;margin-left:-40px}
+.hook{position:absolute;top:22px;left:14px;right:14px;padding:9px 12px;border-radius:12px;background:rgba(255,255,255,.14);backdrop-filter:blur(6px);font-weight:800;font-size:14px;line-height:1.2;border:1px solid rgba(255,255,255,.2)}
+.cap{position:absolute;left:0;right:0;bottom:22%;text-align:center;font-weight:900;font-size:26px;letter-spacing:-.02em;text-transform:uppercase;text-shadow:0 3px 0 #000,0 0 18px rgba(0,0,0,.6)}
+.cap b{color:var(--lime);display:inline-block;animation:pop 1.6s infinite}
+.phone.b .cap{bottom:48%}
+.phone.b .cap b{color:var(--hot)}
+@keyframes pop{0%,100%{transform:scale(1)}15%{transform:scale(1.18)}30%{transform:scale(1)}}
+.bar{position:absolute;bottom:0;left:0;height:4px;background:var(--hot);animation:prog 6s linear infinite}
+@keyframes prog{from{width:0}to{width:100%}}
+/* logos/strip */
+.strip{border-block:1px solid var(--line);padding:22px 0;color:var(--mute);font-size:14px}
+.strip .wrap{display:flex;gap:40px;justify-content:center;flex-wrap:wrap;align-items:center}
+.strip b{color:var(--text)}
+section{padding:110px 0}
+.eyebrow{color:var(--hot);font-weight:800;font-size:13px;letter-spacing:.14em;text-transform:uppercase}
+h2{font-size:clamp(34px,4.2vw,52px);line-height:1.05;letter-spacing:-.035em;font-weight:900;margin:12px 0 18px;max-width:760px}
+.sub{color:var(--mute);font-size:18px;max-width:640px}
+.grid{display:grid;gap:18px;margin-top:56px}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g4{grid-template-columns:repeat(4,1fr)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:28px;transition:border-color .2s,transform .2s}
+.card:hover{border-color:#3a3a4c;transform:translateY(-3px)}
+.card .ic{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;font-size:22px;margin-bottom:18px;background:#1f1f2b}
+.card h3{font-size:19px;letter-spacing:-.01em;margin-bottom:8px}
+.card p{color:var(--mute);font-size:15px}
+.steps{counter-reset:s}
+.step{position:relative;padding-top:56px}
+.step:before{counter-increment:s;content:"0" counter(s);position:absolute;top:22px;left:28px;font:800 13px ui-monospace,monospace;color:var(--hot)}
+.uses{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:56px}
+.use{border-radius:22px;padding:32px;min-height:260px;display:flex;flex-direction:column;justify-content:flex-end;border:1px solid var(--line);position:relative;overflow:hidden}
+.use h3{font-size:26px;letter-spacing:-.02em;margin-bottom:8px}
+.use p{color:#c9c9d6;font-size:15px}
+.use .tag{position:absolute;top:24px;left:28px;font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;opacity:.8}
+.u1{background:linear-gradient(160deg,#3d1527,#14141c 70%)}
+.u2{background:linear-gradient(160deg,#15323d,#14141c 70%)}
+.u3{background:linear-gradient(160deg,#2a3d15,#14141c 70%)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;margin-top:56px}
+.stat{padding:28px;border-left:2px solid var(--hot)}
+.stat b{display:block;font-size:46px;font-weight:900;letter-spacing:-.04em;line-height:1}
+.stat span{color:var(--mute);font-size:14px}
+.styles{display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
+.styles span{padding:10px 18px;border-radius:999px;border:1px solid var(--line);background:var(--panel);font-weight:800}
+.s-bold{text-transform:uppercase;color:#fff;text-shadow:0 2px 0 #000}
+.s-clean{font-weight:500!important}
+.s-pill{background:#fff!important;color:#000}
+.s-kin{color:var(--lime);font-style:italic}
+.s-neon{color:var(--cyan);text-shadow:0 0 12px var(--cyan)}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+pre{background:#0f0f15;border:1px solid var(--line);border-radius:18px;padding:24px;font:14px/1.75 ui-monospace,"SF Mono",Menlo,monospace;color:#d6d6e2;overflow-x:auto}
+pre .c{color:#6b6b80}pre .g{color:var(--lime)}pre .p{color:var(--hot)}
+.final{text-align:center;padding:120px 0;background:radial-gradient(600px 260px at 50% 40%,rgba(255,61,110,.2),transparent 70%)}
+.final h2{margin:12px auto 18px}.final .sub{margin:0 auto}.final .cta{justify-content:center}
+footer{border-top:1px solid var(--line);padding:32px 0;color:var(--mute);font-size:14px}
+footer .wrap{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+footer a:hover{color:var(--text)}
+.reveal{opacity:0;transform:translateY(24px);transition:opacity .7s ease,transform .7s ease}
+.reveal.in{opacity:1;transform:none}
+@media (max-width:900px){
+ .hero .wrap,.split{grid-template-columns:1fr}
+ .phones{height:480px;max-width:440px;margin:0 auto;width:100%}
+ .phone{width:210px}
+ .g3,.g4,.uses,.stats{grid-template-columns:1fr 1fr}
+ nav .links{display:none}
+}
+@media (max-width:560px){.g3,.g4,.uses,.stats{grid-template-columns:1fr}section{padding:80px 0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a class="logo" href="#"><i>▶</i>ClipForge</a>
+  <div class="links"><a href="#features">Features</a><a href="#how">How it works</a><a href="#who">Who it's for</a><a href="#install">Install</a></div>
+  <a class="btn ghost sm" href="https://github.com/RafayYousafzai/ClipForge">★ GitHub</a>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <div>
+    <span class="pill"><b>●</b> Open source · Runs 100% on your Mac</span>
+    <h1>Long videos in.<br><em>Viral clips</em> out.</h1>
+    <p class="lead">ClipForge watches your podcasts, streams, interviews and gaming sessions, finds the moments people will actually finish watching, and ships captioned 9:16 Reels, TikToks and Shorts — fully automatically.</p>
+    <div class="cta">
+      <a class="btn primary" href="#install">Get started — free →</a>
+      <a class="btn ghost" href="#how">See how it works</a>
+    </div>
+    <div class="cmd"><span>$</span> ./clipforge run podcast.mp4 -n 5 --style neon</div>
+  </div>
+  <div class="phones" aria-hidden="true">
+    <div class="phone a"><div class="body"></div><div class="face"></div>
+      <div class="hook">Nobody expected what he said next 👀</div>
+      <div class="cap">this is <b>insane</b></div><div class="bar"></div></div>
+    <div class="phone b"><div class="game"></div><div class="cam"><div class="face"></div></div>
+      <div class="hook">1v4 clutch with 2 HP 🔥</div>
+      <div class="cap">no <b>way</b></div><div class="bar" style="animation-delay:-2s"></div></div>
+  </div>
+</div></header>
+
+<div class="strip"><div class="wrap">
+  <span><b>Instagram Reels</b></span><span><b>TikTok</b></span><span><b>YouTube Shorts</b></span><span>1080×1920 · Rec.709 · −14 LUFS</span>
+</div></div>
+
+<section id="features"><div class="wrap">
+  <div class="reveal">
+    <div class="eyebrow">Everything a clipping editor does</div>
+    <h2>An editing team that never sleeps.</h2>
+    <p class="sub">From a 2-hour upload to post-ready shorts, ClipForge handles picking, cutting, framing, captioning, hooks and sound.</p>
+  </div>
+  <div class="grid g3">
+    <div class="card reveal"><div class="ic">🧠</div><h3>AI moment finder</h3><p>Claude reads the full transcript and ranks payoffs, punchlines, hot takes and reactions — with curiosity hooks that don't spoil the ending.</p></div>
+    <div class="card reveal"><div class="ic">🎯</div><h3>Smart face tracking</h3><p>Reframes wide shots to vertical, follows the active speaker, handles scene cuts and keeps headroom where the eye goes.</p></div>
+    <div class="card reveal"><div class="ic">💬</div><h3>Trendy captions</h3><p>Word-perfect timing with auto-emphasis and emoji. Five styles: Bold, Clean, Pill, Kinetic and Neon. Hinglish supported.</p></div>
+    <div class="card reveal"><div class="ic">🎮</div><h3>Gaming mode</h3><p>Detects your facecam, stacks it over gameplay, scans for hype moments and renders at a buttery 60 fps.</p></div>
+    <div class="card reveal"><div class="ic">✂️</div><h3>Jump cuts & retention</h3><p>Removes dead air with click-free crossfades and punch-in zooms so the pace never drops.</p></div>
+    <div class="card reveal"><div class="ic">🎧</div><h3>Broadcast-grade audio</h3><p>Vocal isolation, music beds that duck under speech, SFX, and mastering to −14 LUFS for every platform.</p></div>
+  </div>
+  <div class="styles reveal">
+    <span class="s-bold">Bold</span><span class="s-clean">Clean</span><span class="s-pill">Pill</span><span class="s-kin">Kinetic</span><span class="s-neon">Neon</span>
+  </div>
+</div></section>
+
+<section id="how" style="padding-top:0"><div class="wrap">
+  <div class="reveal">
+    <div class="eyebrow">How it works</div>
+    <h2>Paste a link. Pick your moments. Post.</h2>
+  </div>
+  <div class="grid g4 steps">
+    <div class="card step reveal"><h3>Drop a video</h3><p>Upload a file or paste a YouTube / Twitch link. Up to 4K sources.</p></div>
+    <div class="card step reveal"><h3>AI finds the gold</h3><p>Transcribe, diarize and score every section for vibe: funny, hype, emotional, educational.</p></div>
+    <div class="card step reveal"><h3>Preview in seconds</h3><p>Fast 540p previews render in about 12 seconds per clip. Keep the ones you love.</p></div>
+    <div class="card step reveal"><h3>Upgrade to HD</h3><p>One click re-renders in full 1080p, ready for Reels, TikTok and Shorts.</p></div>
+  </div>
+</div></section>
+
+<section id="who" style="padding-top:0"><div class="wrap">
+  <div class="reveal">
+    <div class="eyebrow">Built for</div>
+    <h2>Creators and agencies who post daily.</h2>
+  </div>
+  <div class="uses">
+    <div class="use u1 reveal"><span class="tag">Podcasts & interviews</span><h3>One episode, ten shorts</h3><p>Speaker-aware framing, crisp captions and hooks that turn long conversations into a week of content.</p></div>
+    <div class="use u2 reveal"><span class="tag">Gaming & streams</span><h3>Clutches, rage and laughs</h3><p>Facecam layouts, hype detection and 60 fps renders straight from your VODs.</p></div>
+    <div class="use u3 reveal"><span class="tag">Agencies</span><h3>Scale every client</h3><p>Brand templates, a job queue and a local web app your whole team can share — no per-seat SaaS bills.</p></div>
+  </div>
+</div></section>
+
+<section style="padding-top:0"><div class="wrap">
+  <div class="reveal">
+    <div class="eyebrow">Fast. Really fast.</div>
+    <h2>Tuned for Apple Silicon.</h2>
+    <p class="sub">Metal GPU rendering and VideoToolbox hardware encoding. Measured on an M5 Pro.</p>
+  </div>
+  <div class="stats">
+    <div class="stat reveal"><b>~12s</b><span>per clip preview</span></div>
+    <div class="stat reveal"><b>45s</b><span>three clips in full 1080p HD</span></div>
+    <div class="stat reveal"><b>24×</b><span>faster than our first renderer</span></div>
+    <div class="stat reveal"><b>$0</b><span>per clip, no cloud upload</span></div>
+  </div>
+</div></section>
+
+<section id="install" style="padding-top:0"><div class="wrap split">
+  <div class="reveal">
+    <div class="eyebrow">Install</div>
+    <h2>Up and running in minutes.</h2>
+    <p class="sub">You need an Apple Silicon Mac with Python 3.12, uv, Node.js, FFmpeg and the Claude Code CLI. Your videos never leave your machine — only transcript text is sent to Claude for picking moments.</p>
+    <div class="cta"><a class="btn primary" href="https://github.com/RafayYousafzai/ClipForge">View on GitHub →</a></div>
+  </div>
+  <pre class="reveal"><span class="c"># clone</span>
+<span class="p">git</span> clone https://github.com/RafayYousafzai/ClipForge
+<span class="p">cd</span> ClipForge
+
+<span class="c"># install</span>
+(cd pipeline && <span class="p">uv</span> sync --frozen)
+(cd render && <span class="p">npm</span> ci)
+(cd web && <span class="p">npm</span> ci)
+
+<span class="c"># open the web app</span>
+<span class="g">./clipforge start</span>
+
+<span class="c"># or use the CLI</span>
+<span class="g">./clipforge run</span> stream.mp4 -n 5 --vibe funny</pre>
+</div></section>
+
+<div class="final"><div class="wrap reveal">
+  <div class="eyebrow">Stop scrubbing timelines</div>
+  <h2>Your next viral clip is already in your footage.</h2>
+  <p class="sub">Let ClipForge find it.</p>
+  <div class="cta"><a class="btn primary" href="#install">Get ClipForge →</a><a class="btn ghost" href="https://github.com/RafayYousafzai/ClipForge">★ Star on GitHub</a></div>
+</div></div>
+
+<footer><div class="wrap">
+  <span>© 2026 ClipForge · Built by <a href="https://rafaykhan.website">Rafay Khan</a></span>
+  <span><a href="https://github.com/RafayYousafzai/ClipForge">GitHub</a></span>
+</div></footer>
+
+<script>
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});
+document.querySelectorAll('.reveal').forEach(el=>io.observe(el));
+</script>
+</body>
+</html>
